@@ -7,7 +7,20 @@
 //! its own, so the shared egui pass never sees them and the module runs on both
 //! targets.
 
+mod adsb_clouds;
+mod adsb_coverage;
+mod adsb_log;
 mod adsb_map;
+/// The sighting log as a bar chart, the x axis picked from a list.
+mod adsb_plots;
+/// How far each setup hears aircraft, by day, in SQLite (ADS-B SETUP → Range log).
+#[cfg(not(target_arch = "wasm32"))]
+mod adsb_range;
+mod adsb_route;
+// The browser build has no disk to keep tracks on.
+#[cfg(not(target_arch = "wasm32"))]
+mod adsb_tracks;
+mod adsb_wx;
 mod ais_map;
 mod app;
 mod aprs_icons;
@@ -15,6 +28,7 @@ mod aprs_map;
 /// The world the flat maps are drawn from — the globe's own land raster,
 /// sampled on the CPU, plus the border and river geometry and the city table.
 mod basemap;
+mod catalogs;
 pub mod chrome;
 mod colormap;
 mod digi_map;
@@ -27,24 +41,36 @@ mod fuzzy;
 mod hell;
 mod help;
 mod hfdl_map;
+mod i18n;
 mod input;
 /// Which layout the window wears — desktop strip, tablet menus, or the compact
 /// phone strip — and the metrics that follow from it.
 pub mod layout;
 mod login;
 mod login_globe;
+mod mean_spectrum;
 /// Multi-radio shell: one window, one radio per tab. Native-only — the
 /// browser client drives a single (remote) radio.
 mod multi;
 mod prop_map;
+/// The PUBLIC SDRS window's map view: the receivers where they stand.
+mod publicsdr_map;
+/// The full-band strip recorded into SQLite, by session (Scanner → PANO).
+#[cfg(not(target_arch = "wasm32"))]
+mod recorder;
 #[cfg(feature = "remote")]
 mod remote;
+/// Pinned certificates for `wss://` stations nothing public vouches for.
+#[cfg(all(feature = "remote", not(target_arch = "wasm32")))]
+mod remote_tls;
 /// Asking egui for the next frame at the rate actually asked for.
 pub mod repaint;
 mod rf_paint;
 /// Solar-system 3D view. A second OS window natively, a second browser tab on
 /// the web; the sole consumer of depth/MSAA/vertex buffers either way.
 mod solar3d;
+mod sonde_map;
+mod sonde_online;
 mod sstv;
 pub mod theme;
 mod time;
@@ -57,7 +83,7 @@ pub use app::SdroxideApp;
 pub use multi::{MultiApp, RadioFactory, RadioTab, RemoteFactory};
 #[cfg(feature = "remote")]
 pub use remote::{AudioBridge, RemoteController};
-/// The solar-system view as a standalone app, for the browser tab the ☀ 3D
+/// The solar-system view as a standalone app, for the browser tab the SOLAR
 /// chip opens. Natively the same view is a child viewport of the main window
 /// instead — see `solar3d::Solar3d`.
 #[cfg(feature = "remote")]
@@ -528,6 +554,14 @@ mod v3dv_tests {
         assert!(prefer_gl_over_v3dv(&[adapter(Backend::Vulkan, "Broadcom V3D", "V3DV Mesa")]));
         assert!(prefer_gl_over_v3dv(&[adapter(Backend::Vulkan, "v3d 9.0.0.0", "Mesa")]));
     }
+}
+
+/// The main window's title: the program and its version, then what it is
+/// connected to. The version is there so a screenshot says which build it came
+/// from (#664).
+pub fn window_title(detail: &str) -> String {
+    let base = concat!("sdroxide ", env!("CARGO_PKG_VERSION"));
+    if detail.is_empty() { base.to_string() } else { format!("{base} — {detail}") }
 }
 
 /// The application icon, for [`eframe::egui::ViewportBuilder::with_icon`].

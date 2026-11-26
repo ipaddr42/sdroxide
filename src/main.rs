@@ -252,7 +252,17 @@ impl Cli {
 }
 
 fn main() -> anyhow::Result<()> {
+    // Colour only where it is drawn as colour. A console started minimised on
+    // Windows is the legacy conhost, which prints the escape codes as text
+    // unless they are switched on, and a log redirected to a file wants none
+    // (#914).
+    #[cfg(windows)]
+    let ansi = std::io::IsTerminal::is_terminal(&std::io::stdout())
+        && nu_ansi_term::enable_ansi_support().is_ok();
+    #[cfg(not(windows))]
+    let ansi = std::io::IsTerminal::is_terminal(&std::io::stdout());
     tracing_subscriber::fmt()
+        .with_ansi(ansi)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
@@ -346,6 +356,15 @@ fn main() -> anyhow::Result<()> {
         return gui_main::run_remote(&url);
     }
 
+    // The radios the last session left on no row come up off: see
+    // `switch_off_hidden_radios`. The window's choice, so not the server's.
+    match sdroxide_config::switch_off_hidden_radios() {
+        Ok(off) if !off.is_empty() => {
+            tracing::info!("radios on no row switched off at start: {off:?}")
+        }
+        Ok(_) => {}
+        Err(e) => tracing::warn!("switching off the radios on no row: {e}"),
+    }
     let radios = boot_radios(&mut cli, &settings)?;
     let factory_cli = secondary_cli(&cli);
     gui_main::run_multi(radios, &settings, cli.tx_ham_only(&settings), factory_cli)
@@ -395,12 +414,19 @@ fn boot_radios(cli: &mut Cli, settings: &Settings) -> anyhow::Result<Vec<RadioBo
         if let Some(&owner) = owners.get(&slot.id) {
             let mut c = secondary_cli(cli);
             let initial_mode = c.apply_session(store.load_session());
-            tracing::info!("radio {} is radio {}'s panadapter receiver", slot.id + 1, owner + 1);
+            tracing::info!(
+                "radio {} is the panadapter receiver of {}",
+                slot.id + 1,
+                radio_label(owner)
+            );
             radios.push(RadioBoot {
                 id: slot.id,
                 name: slot.name.clone(),
                 enabled: slot.enabled,
-                source: Box::new(null_source::NullSource::attached(c.center_hz(), owner)),
+                source: Box::new(null_source::NullSource::attached(
+                    c.center_hz(),
+                    &radio_label(owner),
+                )),
                 // Says which radio has it, so the shell can keep this one off
                 // the tab strip and name the borrower.
                 caps: DeviceCaps { lent_to: Some(owner), ..synthetic_caps("Panadapter receiver") },
@@ -546,6 +572,9 @@ fn reopen_factory_for(
     // that one path a device that isn't there yet becomes the ordinary
     // reconnecting stand-in instead, and the engine takes it from there.
     let mut was_off = !sdroxide_config::load_radios().is_enabled(id);
+    // Whether this radio already stands in for a lent receiver. See
+    // [`lent_answer`].
+    let mut was_lent = panadapter_owners().contains_key(&id);
     Box::new(move |center: f64| {
         let mut c = cli.clone();
         c.freq = Some(center);
@@ -554,8 +583,16 @@ fn reopen_factory_for(
             was_off = false;
             return open_source(&c, &settings).map_err(|e| format!("{e:#}"));
         }
-        if let Some(owner) = panadapter_owners().get(&id) {
-            return Err(format!("this radio is radio {}'s panadapter receiver", owner + 1));
+        match lent_answer(panadapter_owners().get(&id).copied(), &mut was_lent) {
+            Some(Ok(owner)) => {
+                return Ok((
+                    Box::new(null_source::NullSource::attached(c.center_hz(), &radio_label(owner)))
+                        as Box<dyn IqSource>,
+                    DeviceCaps { lent_to: Some(owner), ..synthetic_caps("Panadapter receiver") },
+                ));
+            }
+            Some(Err(e)) => return Err(e),
+            None => {}
         }
         if !sdroxide_config::load_radios().is_enabled(id) {
             was_off = true;
@@ -578,6 +615,26 @@ fn reopen_factory_for(
             other => other,
         }
     })
+}
+
+/// What a reopen of a radio whose receiver another radio has borrowed answers.
+///
+/// The first time the radio finds itself lent it has to *adopt* the attached
+/// stand-in: only that announces `lent_to`, which is what takes its tab off the
+/// strip. A plain refusal there kept the device it had just released, so after
+/// pairing at runtime the tab stayed with a frozen waterfall until a restart
+/// (#620). From then on it refuses, which keeps the stand-in's retries cheap
+/// until the pairing is undone. `None`: not lent, open the radio as usual.
+fn lent_answer(owner: Option<u32>, was_lent: &mut bool) -> Option<Result<u32, String>> {
+    let Some(owner) = owner else {
+        *was_lent = false;
+        return None;
+    };
+    if std::mem::replace(was_lent, true) {
+        Some(Err(format!("this radio is the panadapter receiver of {}", radio_label(owner))))
+    } else {
+        Some(Ok(owner))
+    }
 }
 
 /// The command line, minus everything that belongs to radio 0 alone: the
@@ -1224,7 +1281,7 @@ fn open_converted_source(
     // mean the dial rather than the I.F.
     let caps = sdroxide_radio::plan_caps(caps, &plan, &radio.freq_ranges_rx, &radio.freq_ranges_tx);
     log_stated_ranges(radio, &caps);
-    Ok((Box::new(ConvertedSource::with_plan(source, plan)), caps))
+    Ok((Box::new(ConvertedSource::with_plan_at_dial(source, plan, cli.center_hz())), caps))
 }
 
 /// What is in front of this radio, band by band: the transverter table first,
@@ -1250,6 +1307,7 @@ fn converter_plan(radio: &RadioConfig) -> sdroxide_radio::ConverterPlan {
             tx_offset_hz: tx_offset,
             // A ceiling of 1.0 is no ceiling; anything less is one.
             tx_drive: (x.tx_drive < 1.0).then(|| x.tx_drive.clamp(0.0, 1.0)),
+            rf_out: x.elad_rf_out,
         });
         tracing::info!(
             "transverter {}: {:.3}–{:.3} MHz on the dial, hardware {:.6} MHz {}; transmit {}",
@@ -1284,6 +1342,7 @@ fn converter_plan(radio: &RadioConfig) -> sdroxide_radio::ConverterPlan {
             rx_offset_hz: offset,
             tx_offset_hz: tx_offset,
             tx_drive: None,
+            rf_out: false,
         });
     }
     sdroxide_radio::ConverterPlan::from_steps(steps)
@@ -1355,6 +1414,21 @@ fn open_paired_source(
 /// Read once at boot from every scope's `radio.json`. Such a radio does not
 /// open its own device — the radio that borrowed it does — so it comes up on
 /// the stand-in source instead, with a tab that says as much.
+/// A radio as the operator knows it, for messages: the name they gave it, or
+/// "radio N" by its place in the tab order when it has none. The roster id is
+/// never shown on its own: ids are not positions, and a station whose ids run
+/// 0, 5, 6, 7 read "radio 7" for the sixth radio (#913).
+fn radio_label(id: u32) -> String {
+    let roster = sdroxide_config::load_radios();
+    if let Some(slot) = roster.radios.iter().find(|s| s.id == id) {
+        if !slot.name.trim().is_empty() {
+            return format!("\"{}\"", slot.name.trim());
+        }
+    }
+    let place = roster.radios.iter().position(|s| s.id == id).map_or(id, |p| p as u32);
+    format!("radio {}", place + 1)
+}
+
 fn panadapter_owners() -> std::collections::HashMap<u32, u32> {
     let roster = sdroxide_config::load_radios();
     let mut owners = std::collections::HashMap::new();
@@ -1700,7 +1774,7 @@ fn hpsdr_caps(board: &str, sample_rate: f64, protocol: u8, has_lna: bool, ddc: u
         audio_mode: false,
         freq_ranges_rx: vec![(0.0, nyquist)],
         freq_ranges_tx: if tx_channels > 0 {
-            vec![(1_800_000.0, if hermes_lite { 30_000_000.0 } else { 54_000_000.0 })]
+            vec![(1_800_000.0, if hermes_lite { nyquist } else { 54_000_000.0 })]
         } else {
             Vec::new()
         },
@@ -1756,29 +1830,8 @@ fn open_rx888_source(
 /// clock the two do not meet, and the gap is published rather than papered over
 /// — see `sdroxide_rx888::band::freq_ranges`.
 fn rx888_caps(src: &rx888_source::Rx888Source) -> DeviceCaps {
-    use sdroxide_types::{Direction, GainElement, Rx888Config};
     let rate = src.sample_rate_hz();
-    let mut gains = vec![
-        // The AD8370's vernier is linear in voltage, so the dB step
-        // varies; a request is snapped to the nearest code and reported
-        // back, which makes a fine slider honest enough.
-        GainElement::db(Rx888Config::VGA_ELEMENT, Direction::Rx, -6.0, 34.0, 0.5),
-        GainElement::db(Rx888Config::ATT_ELEMENT, Direction::Rx, -31.5, 0.0, 0.5),
-    ];
-    // Only offer the tuner's gain on a receiver that has one, so the control
-    // does not appear on a board where it would do nothing.
-    if src.vhf_capable() {
-        gains.push(
-            // 29 discrete steps, snapped and reported back like the two above.
-            GainElement::db(
-                Rx888Config::TUNER_GAIN_ELEMENT,
-                Direction::Rx,
-                0.0,
-                Rx888Config::TUNER_GAIN_MAX_DB,
-                0.1,
-            ),
-        );
-    }
+    let gains = src.rx_gain_elements();
     DeviceCaps {
         driver: "rx888".into(),
         label: src.describe(),
@@ -1873,11 +1926,10 @@ fn open_elad_source(
 /// that answers: over the USB gateway the rig cannot be asked anything, so
 /// claiming an SWR sensor there would put a needle on screen that never moves.
 ///
-/// `full_duplex` is false. Whether the DDC keeps streaming through an over has
-/// not been checked on hardware, and half duplex is the assumption that is safe
-/// to be wrong about: it costs a receiver that goes quiet for the length of a
-/// transmission, where the other way round costs a panadapter painting the
-/// station's own transmitter.
+/// `full_duplex` is false unless the operator asks to hear their own signal
+/// (`EladConfig::hear_own_tx`). The DDC does stream through an over — an
+/// FDM-DUO keyed at its own microphone is heard in the receiver — so reading
+/// it through one is a choice, not a capability.
 fn elad_caps(src: &elad_source::EladSource) -> DeviceCaps {
     use sdroxide_types::{Direction, EladConfig, GainElement};
     let model = src.model();
@@ -1885,9 +1937,13 @@ fn elad_caps(src: &elad_source::EladSource) -> DeviceCaps {
     DeviceCaps {
         driver: "elad".into(),
         label: src.describe(),
+        rx_antenna_is_xvtr: true,
         rx_channels: 1,
         tx_channels: usize::from(tx),
-        full_duplex: false,
+        // Only when the operator has asked to hear their own signal: the DDC
+        // streams through an over, so reading it is all "full duplex" means
+        // here (see `EladConfig::hear_own_tx`).
+        full_duplex: src.hears_own_tx(),
         // Wideband I/Q in, audio out — the same shape as TCI.
         tx_audio: tx,
         freq_ranges_rx: vec![model.rx_range_hz()],
@@ -2421,6 +2477,9 @@ fn pluto_caps(src: &pluto_source::PlutoSource, rx: u8) -> DeviceCaps {
         // sibling radio's retune moves this radio's centre too (and vice
         // versa). Stated only when a sibling is possible.
         shared_lo_rx: src.rx_chains() > 1,
+        // RX2 borrowed as a second aerial: what puts the filter's controls on
+        // the main window's DIV strip (issue #525).
+        diversity: src.diversity_running(),
         ..DeviceCaps::default()
     }
 }
@@ -2470,19 +2529,38 @@ fn rtlsdr_caps(src: &rtlsdr_source::RtlSdrSource, driver: &str) -> DeviceCaps {
         audio_mode: false,
         freq_ranges_rx,
         sample_rates: sdroxide_types::RtlSdrConfig::SAMPLE_RATES.to_vec(),
-        gains: vec![
-            // The hardware only has 29 discrete steps; a request is snapped to
-            // the nearest and reported back, so a fine slider is honest enough.
-            sdroxide_types::GainElement::db(
-                sdroxide_types::RtlSdrConfig::TUNER_GAIN_ELEMENT,
-                sdroxide_types::Direction::Rx,
-                0.0,
-                sdroxide_types::RtlSdrConfig::GAIN_MAX_DB,
-                0.1,
-            ),
-        ],
+        gains: rtlsdr_gains(driver),
         ..DeviceCaps::default()
     }
+}
+
+/// An RTL-SDR's gain stages. Over USB the tuner's three, one by one — LNA
+/// and mixer on their measured ladders, the IF VGA in steps for want of a
+/// measured table — while the combined ladder stays in Settings → Radio;
+/// `rtl_tcp` has no opcode for the R82xx's stages, so a network dongle keeps
+/// the one combined rail.
+// Why: HDZ 2026-11-09: "beim RTL-SDR … LNA Gain (RF Gain) … IF Gain"; three
+//      rails fit the strip ("bringen wir drei unter?", measured).
+fn rtlsdr_gains(driver: &str) -> Vec<sdroxide_types::GainElement> {
+    use sdroxide_rtlsdr::{STAGE_MAX_INDEX, Stage, stage_db};
+    use sdroxide_types::{Direction, GainElement, RtlSdrConfig as R};
+    if driver != "rtlsdr" {
+        // The hardware only has 29 discrete steps; a request is snapped to
+        // the nearest and reported back, so a fine slider is honest enough.
+        return vec![GainElement::db(
+            R::TUNER_GAIN_ELEMENT,
+            Direction::Rx,
+            0.0,
+            R::GAIN_MAX_DB,
+            0.1,
+        )];
+    }
+    let top = |s: Stage| (0..=STAGE_MAX_INDEX).map(|i| stage_db(s, i)).fold(0.0, f64::max);
+    vec![
+        GainElement::db(R::LNA_GAIN_ELEMENT, Direction::Rx, 0.0, top(Stage::Lna), 0.1),
+        GainElement::db(R::MIX_GAIN_ELEMENT, Direction::Rx, 0.0, top(Stage::Mixer), 0.1),
+        GainElement::steps(R::IF_GAIN_ELEMENT, Direction::Rx, 0.0, f64::from(STAGE_MAX_INDEX), 1.0),
+    ]
 }
 
 /// Build the wideband SpyServer source from radio.json.
@@ -2783,6 +2861,9 @@ fn smartsdr_caps(model: &str, label: String) -> DeviceCaps {
         tx_audio: true,
         freq_ranges_rx: vec![(30_000.0, rx_top)],
         freq_ranges_tx: tx,
+        // Every FLEX has a directional coupler and reports SWR on its `SWR`
+        // meter, which the backend passes on while it is on the air.
+        has_swr_sensor: true,
         sample_rates: sdroxide_types::SmartSdrConfig::IQ_RATES.to_vec(),
         // No RX gain elements: a FLEX has no user-settable front-end gain in the
         // sense this list means. Its `display pan rfgain` is a per-panadapter
@@ -2817,6 +2898,7 @@ fn cat_caps(radio: &RadioConfig) -> DeviceCaps {
     DeviceCaps {
         driver: "cat".into(),
         label: format!("{} (CAT)", radio.cat.family.label()),
+        rx_antenna_is_xvtr: radio.cat.family == sdroxide_types::CatFamily::Elad,
         rx_channels: 1,
         tx_channels: 1,
         audio_mode: demod,
@@ -2870,6 +2952,20 @@ fn synthetic_caps(label: &str) -> DeviceCaps {
 mod tests {
     use super::*;
 
+    /// #620: lent at runtime, the radio takes the attached stand-in once, then
+    /// refuses until the pairing is undone, and takes it again when re-lent.
+    #[test]
+    fn a_radio_lent_at_runtime_adopts_the_stand_in_once() {
+        let mut was_lent = false;
+        assert_eq!(lent_answer(Some(0), &mut was_lent), Some(Ok(0)));
+        assert!(matches!(lent_answer(Some(0), &mut was_lent), Some(Err(_))));
+        assert_eq!(lent_answer(None, &mut was_lent), None);
+        assert_eq!(lent_answer(Some(2), &mut was_lent), Some(Ok(2)));
+        // Lent at boot, it already holds the stand-in: it only refuses.
+        let mut was_lent = true;
+        assert!(matches!(lent_answer(Some(0), &mut was_lent), Some(Err(_))));
+    }
+
     fn cli(oob: bool) -> Cli {
         let mut c = Cli::parse_from(["sdroxide"]);
         c.oob_tx = oob;
@@ -2890,6 +2986,30 @@ mod tests {
         // Already unlocked in the config: the flag changes nothing either way.
         assert!(!cli(false).tx_ham_only(&open));
         assert!(!cli(true).tx_ham_only(&open));
+    }
+
+    #[test]
+    fn hl2_transverter_tx_uses_the_hardware_bandwidth_not_the_ten_meter_band_edge() {
+        use sdroxide_radio::{ConverterPlan, ConverterStep, plan_caps};
+
+        let caps = hpsdr_caps("Hermes-Lite 2", 192_000.0, 1, true, 0);
+        assert!(caps.may_tx_hz(30_220_000.0));
+        assert!(caps.may_tx_hz(38_400_000.0));
+        assert!(!caps.may_tx_hz(38_400_001.0));
+        let plan = ConverterPlan::from_steps([ConverterStep {
+            band: Some((144_000_000.0, 148_000_000.0)),
+            rx_offset_hz: -116_000_000.0,
+            tx_offset_hz: Some(-116_000_000.0),
+            tx_drive: Some(0.02),
+            rf_out: false,
+        }]);
+        let converted = plan_caps(caps, &plan, &[], &[]);
+        assert!(converted.may_tx_hz(146_820_000.0 - 600_000.0));
+        assert!(converted.may_tx_hz(148_000_000.0));
+        assert!(!converted.may_tx_hz(148_000_001.0));
+        let secondary = hpsdr_caps("Hermes-Lite 2", 192_000.0, 1, true, 1);
+        assert_eq!(secondary.tx_channels, 0);
+        assert!(secondary.freq_ranges_tx.is_empty());
     }
 
     /// The flag is opt-in on the command line and nowhere else.

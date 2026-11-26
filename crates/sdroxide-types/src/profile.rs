@@ -54,10 +54,39 @@ pub struct ModeProfile {
     pub noise_reduction: Option<NrLevel>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_notch: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sam_sideband: Option<crate::SamSideband>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sam_mrc_tau_s: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wfm_stereo: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fm_decrackle: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fm_deemph: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fm_decrackle_dip: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub binaural: Option<bool>,
+    // The NR menu's filters, appended after the rest: HUM and the SK
+    // post-filter with its settings, remembered per mode like the NR engine
+    // and FM-DECRACKLE beside them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hum_filter: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sk_filter: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sk_filter_tau_s: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sk_filter_open_s: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sk_filter_close_s: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sk_filter_width: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sk_filter_after_nr: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sk_filter_boost_db: Option<f32>,
 }
 
 /// Float equality by representation, for [`ModeProfile::trim_against`].
@@ -78,8 +107,21 @@ impl ModeProfile {
             && self.squelch_db.is_none()
             && self.noise_reduction.is_none()
             && self.auto_notch.is_none()
+            && self.sam_sideband.is_none()
+            && self.sam_mrc_tau_s.is_none()
             && self.wfm_stereo.is_none()
+            && self.fm_decrackle.is_none()
+            && self.fm_deemph.is_none()
+            && self.fm_decrackle_dip.is_none()
             && self.binaural.is_none()
+            && self.hum_filter.is_none()
+            && self.sk_filter.is_none()
+            && self.sk_filter_tau_s.is_none()
+            && self.sk_filter_open_s.is_none()
+            && self.sk_filter_close_s.is_none()
+            && self.sk_filter_width.is_none()
+            && self.sk_filter_after_nr.is_none()
+            && self.sk_filter_boost_db.is_none()
     }
 
     /// This profile with `base` filling in every field it does not speak to.
@@ -91,8 +133,21 @@ impl ModeProfile {
             squelch_db: self.squelch_db.or(base.squelch_db),
             noise_reduction: self.noise_reduction.or(base.noise_reduction),
             auto_notch: self.auto_notch.or(base.auto_notch),
+            sam_sideband: self.sam_sideband.or(base.sam_sideband),
+            sam_mrc_tau_s: self.sam_mrc_tau_s.or(base.sam_mrc_tau_s),
             wfm_stereo: self.wfm_stereo.or(base.wfm_stereo),
+            fm_decrackle: self.fm_decrackle.or(base.fm_decrackle),
+            fm_deemph: self.fm_deemph.or(base.fm_deemph),
+            fm_decrackle_dip: self.fm_decrackle_dip.or(base.fm_decrackle_dip),
             binaural: self.binaural.or(base.binaural),
+            hum_filter: self.hum_filter.or(base.hum_filter),
+            sk_filter: self.sk_filter.or(base.sk_filter),
+            sk_filter_tau_s: self.sk_filter_tau_s.or(base.sk_filter_tau_s),
+            sk_filter_open_s: self.sk_filter_open_s.or(base.sk_filter_open_s),
+            sk_filter_close_s: self.sk_filter_close_s.or(base.sk_filter_close_s),
+            sk_filter_width: self.sk_filter_width.or(base.sk_filter_width),
+            sk_filter_after_nr: self.sk_filter_after_nr.or(base.sk_filter_after_nr),
+            sk_filter_boost_db: self.sk_filter_boost_db.or(base.sk_filter_boost_db),
         }
     }
 
@@ -120,11 +175,51 @@ impl ModeProfile {
         if self.auto_notch == default.auto_notch {
             self.auto_notch = None;
         }
+        if self.sam_sideband == default.sam_sideband {
+            self.sam_sideband = None;
+        }
+        if self.sam_mrc_tau_s == default.sam_mrc_tau_s {
+            self.sam_mrc_tau_s = None;
+        }
         if self.wfm_stereo == default.wfm_stereo {
             self.wfm_stereo = None;
         }
+        if self.fm_decrackle == default.fm_decrackle {
+            self.fm_decrackle = None;
+        }
+        if self.fm_deemph == default.fm_deemph {
+            self.fm_deemph = None;
+        }
+        if self.fm_decrackle_dip == default.fm_decrackle_dip {
+            self.fm_decrackle_dip = None;
+        }
         if self.binaural == default.binaural {
             self.binaural = None;
+        }
+        if self.hum_filter == default.hum_filter {
+            self.hum_filter = None;
+        }
+        if self.sk_filter == default.sk_filter {
+            self.sk_filter = None;
+        }
+        if self.sk_filter_tau_s.zip(default.sk_filter_tau_s).is_some_and(|(a, b)| same(a, b)) {
+            self.sk_filter_tau_s = None;
+        }
+        if self.sk_filter_open_s.zip(default.sk_filter_open_s).is_some_and(|(a, b)| same(a, b)) {
+            self.sk_filter_open_s = None;
+        }
+        if self.sk_filter_close_s.zip(default.sk_filter_close_s).is_some_and(|(a, b)| same(a, b)) {
+            self.sk_filter_close_s = None;
+        }
+        if self.sk_filter_width == default.sk_filter_width {
+            self.sk_filter_width = None;
+        }
+        if self.sk_filter_after_nr == default.sk_filter_after_nr {
+            self.sk_filter_after_nr = None;
+        }
+        if self.sk_filter_boost_db.zip(default.sk_filter_boost_db).is_some_and(|(a, b)| same(a, b))
+        {
+            self.sk_filter_boost_db = None;
         }
     }
 
@@ -139,8 +234,21 @@ impl ModeProfile {
             && self.squelch_db.is_none_or(|v| same(v, rx.squelch_db))
             && self.noise_reduction.is_none_or(|v| v == rx.noise_reduction)
             && self.auto_notch.is_none_or(|v| v == rx.auto_notch)
+            && self.sam_sideband.is_none_or(|v| v == rx.sam_sideband)
+            && self.sam_mrc_tau_s.is_none_or(|v| v == rx.sam_mrc_tau_s)
             && self.wfm_stereo.is_none_or(|v| v == rx.wfm_stereo)
+            && self.fm_decrackle.is_none_or(|v| v == rx.fm_decrackle)
+            && self.fm_deemph.is_none_or(|v| v == rx.fm_deemph)
+            && self.fm_decrackle_dip.is_none_or(|v| v == rx.fm_decrackle_dip)
             && self.binaural.is_none_or(|v| v == rx.binaural)
+            && self.hum_filter.is_none_or(|v| v == rx.hum_filter)
+            && self.sk_filter.is_none_or(|v| v == rx.sk_filter)
+            && self.sk_filter_tau_s.is_none_or(|v| same(v, rx.sk_filter_tau_s))
+            && self.sk_filter_open_s.is_none_or(|v| same(v, rx.sk_filter_open_s))
+            && self.sk_filter_close_s.is_none_or(|v| same(v, rx.sk_filter_close_s))
+            && self.sk_filter_width.is_none_or(|v| v == rx.sk_filter_width)
+            && self.sk_filter_after_nr.is_none_or(|v| v == rx.sk_filter_after_nr)
+            && self.sk_filter_boost_db.is_none_or(|v| same(v, rx.sk_filter_boost_db))
     }
 
     /// Write every field this profile has an opinion about into `rx`.
@@ -167,11 +275,50 @@ impl ModeProfile {
         if let Some(v) = self.auto_notch {
             rx.auto_notch = v;
         }
+        if let Some(v) = self.sam_sideband {
+            rx.sam_sideband = v;
+        }
+        if let Some(v) = self.sam_mrc_tau_s {
+            rx.sam_mrc_tau_s = crate::sam_mrc_tau_snap(v);
+        }
         if let Some(v) = self.wfm_stereo {
             rx.wfm_stereo = v;
         }
+        if let Some(v) = self.fm_decrackle {
+            rx.fm_decrackle = v;
+        }
+        if let Some(v) = self.fm_deemph {
+            rx.fm_deemph = v;
+        }
+        if let Some(v) = self.fm_decrackle_dip {
+            rx.fm_decrackle_dip = v;
+        }
         if let Some(v) = self.binaural {
             rx.binaural = v;
+        }
+        if let Some(v) = self.hum_filter {
+            rx.hum_filter = v;
+        }
+        if let Some(v) = self.sk_filter {
+            rx.sk_filter = v;
+        }
+        if let Some(v) = self.sk_filter_tau_s {
+            rx.sk_filter_tau_s = v;
+        }
+        if let Some(v) = self.sk_filter_open_s {
+            rx.sk_filter_open_s = v;
+        }
+        if let Some(v) = self.sk_filter_close_s {
+            rx.sk_filter_close_s = v;
+        }
+        if let Some(v) = self.sk_filter_width {
+            rx.sk_filter_width = v;
+        }
+        if let Some(v) = self.sk_filter_after_nr {
+            rx.sk_filter_after_nr = v;
+        }
+        if let Some(v) = self.sk_filter_boost_db {
+            rx.sk_filter_boost_db = v;
         }
     }
 }

@@ -1,4 +1,4 @@
-//! The engine's picture stores: the five transmit presets an operator composes
+//! The engine's picture stores: the ten transmit presets an operator composes
 //! from, and the directories of received pictures a gallery is a window onto.
 //!
 //! All of it used to be client state, which meant a browser tab had no presets
@@ -10,7 +10,7 @@
 //!
 //! * pure image work ([`normalise`], [`thumbnail`], [`page`]) with no I/O, so
 //!   the bounds and the ordering can be tested without a filesystem;
-//! * [`ImagePresetStore`], the five slots and their messages, small enough to
+//! * [`ImagePresetStore`], the ten slots and their messages, small enough to
 //!   sit on the engine thread;
 //! * [`GalleryWorker`], everything that walks a directory or decodes a big
 //!   picture — off the engine thread, because that loop is the audio loop and a
@@ -132,13 +132,18 @@ pub fn page(mut all: Vec<Raw>, offset: u32, count: u32) -> (Vec<Raw>, u32) {
 
 /// Every directory a kind is read from, the one it is written to first.
 fn read_dirs(kind: ImageKind) -> Vec<PathBuf> {
+    // After the current store, the built-in one when the operator has moved the
+    // store elsewhere: what was received before the move has to stay visible, or
+    // choosing a folder looks like data loss to the person who did it.
+    let moved = sdroxide_config::picture_default_rx_dir(kind);
     match kind {
-        ImageKind::Sstv => sdroxide_config::image_rx_dir("sstv").into_iter().collect(),
+        ImageKind::Sstv => sdroxide_config::image_rx_dir("sstv").into_iter().chain(moved).collect(),
         // The legacy directory is read and never written. A collection saved
         // before charts moved to the pictures directory has to stay visible, or
         // the move looks like data loss to the person it happened to.
         ImageKind::Wefax => sdroxide_config::wefax_rx_dir()
             .into_iter()
+            .chain(moved)
             .chain(sdroxide_config::wefax_legacy_rx_dir())
             .collect(),
     }
@@ -276,7 +281,7 @@ struct Slot {
     thumb: Vec<u8>,
 }
 
-/// The five transmit presets: a source picture and an overlay message each.
+/// The ten transmit presets: a source picture and an overlay message each.
 ///
 /// Only the source is kept. The crop, the header strip and the text are
 /// composited client-side, so the panel can redraw a preview on every keystroke

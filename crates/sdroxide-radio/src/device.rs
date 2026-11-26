@@ -548,6 +548,12 @@ impl IqSource for SoapyRxSource {
         self.lo_offset
     }
 
+    /// A centre of its own — whatever SoapySDR device is behind it — so the engine
+    /// may centre the I/Q on a resting dial (`Engine::recentre_after_dwell`).
+    fn recentre_on_dwell(&self) -> bool {
+        true
+    }
+
     fn describe(&self) -> String {
         format!("{} ({:.3} Msps)", self.caps.label, self.sample_rate / 1e6)
     }
@@ -941,6 +947,9 @@ fn probe_caps(dev: &soapysdr::Device) -> Result<DeviceCaps> {
         commands_squelch: false,
         commands_rig_power: false,
         has_rx_antenna: false,
+        agc_off_unavailable: false,
+        has_atu: false,
+        rx_antenna_is_xvtr: false,
         wide_span_hz: 0.0,
         // A SoapySDR device may well have two coherent receivers; nothing in
         // the API says so, and nothing here combines them.

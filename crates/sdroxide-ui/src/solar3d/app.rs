@@ -1,5 +1,5 @@
 //! The solar-system view as a whole application, for the browser tab that the
-//! ☀ 3D chip opens.
+//! SOLAR chip opens.
 //!
 //! Natively this view is a child viewport of the main window and `Solar3d`
 //! drives it from the root pass. In the browser there is no such parent: the
@@ -59,6 +59,7 @@ impl SolarApp {
             ui.menu_font_size,
         );
         crate::theme::set_map_cities(ui.map_cities);
+        crate::i18n::set_language(ui.language);
         crate::theme::apply(&cc.egui_ctx);
         if let Some(rs) = cc.wgpu_render_state.as_ref() {
             super::gpu::init(rs);

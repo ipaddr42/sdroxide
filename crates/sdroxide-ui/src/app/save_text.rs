@@ -12,7 +12,8 @@
 //! [`crate::download::save`] the ADIF export uses.
 
 use sdroxide_types::{
-    AcarsStatus, DigiStatus, HfdlDecode, NavtexStatus, Pi4Spot, SkimmerSpot, Vdl2Message, WsprSpot,
+    AcarsStatus, DigiStatus, HfdlDecode, JttyStatus, NavtexStatus, Pi4Spot, SkimmerSpot,
+    Vdl2Message, WsprSpot,
 };
 
 /// A UTC timestamp as a log line wants it.
@@ -49,6 +50,7 @@ pub fn digi_has_log(status: &DigiStatus) -> bool {
     !status.text_rx.trim().is_empty()
         || status.acars.as_ref().is_some_and(|a| !a.messages.is_empty())
         || status.navtex.as_ref().is_some_and(|n| !n.messages.is_empty())
+        || status.jtty.as_ref().is_some_and(|j| !j.messages.is_empty())
         || !status.fsq_messages.is_empty()
         || status.packet.as_ref().is_some_and(|p| !p.heard.is_empty())
         || status.js8.as_ref().is_some_and(|j| !j.messages.is_empty())
@@ -94,6 +96,11 @@ pub fn digi_log(status: &DigiStatus) -> Option<(String, String)> {
     }
     if let Some(n) = &status.navtex {
         return Some((format!("sdroxide-{}-log.txt", slug(status)), navtex_text(n)));
+    }
+    if let Some(j) = &status.jtty
+        && !j.messages.is_empty()
+    {
+        return Some((format!("sdroxide-{}-log.txt", slug(status)), jtty_text(j)));
     }
     if let Some(p) = &status.packet
         && !p.heard.is_empty()
@@ -187,6 +194,21 @@ fn navtex_text(n: &NavtexStatus) -> String {
     out
 }
 
+fn jtty_text(j: &JttyStatus) -> String {
+    let mut out = String::from("utc\taudio_hz\tsnr_db\tcomplete\ttext\n");
+    for m in &j.messages {
+        out.push_str(&format!(
+            "{}\t{:.0}\t{}\t{}\t{}\n",
+            stamp(m.at_unix),
+            m.audio_hz,
+            m.snr_db,
+            if m.complete { "yes" } else { "no" },
+            tsv(&m.text)
+        ));
+    }
+    out
+}
+
 /// The WSPR spot list as CSV.
 pub fn wspr_spots_csv(spots: &[WsprSpot]) -> String {
     let mut out = String::from("utc,call,grid,power_dbm,freq_mhz,snr_db,dt\n");
@@ -238,6 +260,38 @@ pub fn hfdl_log_text(log: &[HfdlDecode]) -> String {
     out
 }
 
+/// The HFDL ACARS messages as CSV, oldest first — the order the ACARS pane
+/// saves in, and the one a file reads naturally in. `messages` is newest first,
+/// as the status carries it; a decode without an ACARS message is skipped.
+pub fn hfdl_acars_csv(messages: &[HfdlDecode]) -> String {
+    let mut out = String::from(
+        "utc,freq_khz,snr_db,direction,registration,flight,icao,label,sublabel,block_id,msg_num,\
+         crc_ok,more,text,decoded\n",
+    );
+    for d in messages.iter().rev() {
+        let Some(a) = &d.acars else { continue };
+        out.push_str(&format!(
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
+            stamp(d.unix),
+            d.freq_khz,
+            d.snr_db.map_or(String::new(), |v| format!("{v:.1}")),
+            if a.downlink { "down" } else { "up" },
+            csv(&a.registration),
+            csv(a.flight.trim()),
+            csv(a.icao.as_deref().unwrap_or("")),
+            csv(&a.label),
+            csv(a.sublabel.as_deref().unwrap_or("")),
+            csv(&a.block_id.map(String::from).unwrap_or_default()),
+            csv(&a.msg_num),
+            if a.crc_ok { "ok" } else { "bad" },
+            if a.more { "yes" } else { "no" },
+            csv(&a.text),
+            csv(a.decoded.as_deref().unwrap_or("")),
+        ));
+    }
+    out
+}
+
 /// The VDL2 message log as text.
 pub fn vdl2_log_text(messages: &[Vdl2Message]) -> String {
     let mut out = String::from("utc\tfreq_mhz\tsnr_db\tsummary\n");
@@ -280,6 +334,54 @@ mod tests {
         assert_eq!(csv("a,b"), "\"a,b\"");
         assert_eq!(csv("say \"hi\""), "\"say \"\"hi\"\"\"");
         assert_eq!(csv("two\nlines"), "\"two\nlines\"");
+    }
+
+    fn hfdl_msg(unix: i64, text: &str) -> HfdlDecode {
+        HfdlDecode {
+            unix,
+            kind: "acars".into(),
+            gs: None,
+            freq_khz: 8_912,
+            snr_db: Some(11.5),
+            freq_skew_hz: None,
+            fec_corrected: None,
+            details: String::new(),
+            position: None,
+            acars: Some(sdroxide_types::HfdlAcars {
+                downlink: true,
+                registration: "N123AB".into(),
+                flight: "UAL012 ".into(),
+                icao: Some("A1B2C3".into()),
+                label: "H1".into(),
+                block_id: Some('4'),
+                msg_num: "M01A".into(),
+                text: text.into(),
+                crc_ok: true,
+                decoded: Some("ETA 1530".into()),
+                ..Default::default()
+            }),
+        }
+    }
+
+    /// The ACARS CSV reads oldest first (the status carries newest first), keeps
+    /// a message's own line breaks inside one quoted field, and skips a decode
+    /// that carried no message.
+    #[test]
+    fn hfdl_acars_export_is_chronological_and_quotes_the_text() {
+        let mut plain = hfdl_msg(0, "");
+        plain.acars = None;
+        let newest_first =
+            [hfdl_msg(2_000, "SECOND, WITH COMMA"), plain, hfdl_msg(1_000, "FIRST\r\nLINE2")];
+        let out = hfdl_acars_csv(&newest_first);
+        let mut lines = out.lines();
+        assert!(lines.next().unwrap().starts_with("utc,freq_khz,snr_db,direction,registration,"));
+        assert!(out.matches("N123AB").count() == 2, "a decode with no message adds no row: {out}");
+        let first = out.find("FIRST").unwrap();
+        let second = out.find("SECOND").unwrap();
+        assert!(first < second, "oldest first: {out}");
+        assert!(out.contains("\"SECOND, WITH COMMA\""), "{out}");
+        assert!(out.contains("\"FIRST\r\nLINE2\""), "{out}");
+        assert!(out.contains(",down,N123AB,UAL012,A1B2C3,H1,,4,M01A,ok,no,"), "{out}");
     }
 
     #[test]

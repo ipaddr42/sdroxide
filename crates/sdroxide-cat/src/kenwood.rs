@@ -348,13 +348,7 @@ fn mode_digit(m: Mode) -> (char, bool) {
         // No rig has an ADS-B mode and none ever will: the dial is at
         // 1090 MHz. Grouped with FM so nothing downstream has to special-case
         // a mode a radio can neither be put into nor report back.
-        Mode::Nfm
-        | Mode::Wfm
-        | Mode::Adsb
-        | Mode::Vdl2
-        | Mode::Ais
-        | Mode::Hfdl
-        | Mode::HdRadio => ('4', false),
+        Mode::Nfm | Mode::Wfm | Mode::Adsb | Mode::Vdl2 | Mode::Ais | Mode::HdRadio => ('4', false),
         // RIFP keys the carrier itself and VHF packet frequency-modulates it:
         // data over FM, not over a sideband.
         Mode::Rifp | Mode::Packet | Mode::Aprs | Mode::SstvFm | Mode::RttyFm => ('4', true),
@@ -377,14 +371,25 @@ fn mode_digit(m: Mode) -> (char, bool) {
         | Mode::Rtty
         | Mode::Olivia
         | Mode::Thor
+        | Mode::Contestia
+        | Mode::DominoEx
+        | Mode::Mfsk
+        | Mode::Mt63
         | Mode::Fsq
         | Mode::Hell
         | Mode::PacketHf
+        | Mode::Mercury
+        | Mode::Data2g
         | Mode::AtChat
         | Mode::Rade => ('2', true),
-        Mode::Usb | Mode::Spec | Mode::Sstv | Mode::Wefax | Mode::Navtex | Mode::RfPaint => {
-            ('2', false)
-        }
+        Mode::Usb
+        | Mode::Spec
+        | Mode::Hfdl
+        | Mode::Jtty
+        | Mode::Sstv
+        | Mode::Wefax
+        | Mode::Navtex
+        | Mode::RfPaint => ('2', false),
     }
 }
 
@@ -728,7 +733,7 @@ impl Protocol for Kenwood {
 /// reporting whatever character happens to sit at offset 26 — a dialect that
 /// does not match must look like a rig that cannot answer, not like one that is
 /// permanently on the air.
-fn if_transmitting(body: &str) -> Option<bool> {
+pub(crate) fn if_transmitting(body: &str) -> Option<bool> {
     const TX_FLAG: usize = 26;
     const IF_BODY_LEN: usize = 35;
     if body.len() != IF_BODY_LEN {

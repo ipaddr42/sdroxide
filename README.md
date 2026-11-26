@@ -66,8 +66,9 @@ One binary, three ways to run it:
   the two sidebands are two different transmissions, one to each ear), DIGU/DIGL, a
   spectrum-only mode, **FT8/FT4/FT2**, **JS8** (all four speeds, with directed
   messaging, heartbeats and multi-frame free text), the keyboard modes
-  **PSK31**, **RTTY**,
-  **Olivia**, **THOR** and **FSQ** (with directed messaging + images),
+  **PSK31** (with fldigi's faster speeds, 8PSK and the coded BPSK63F/R/C/RC
+  families), **RTTY**,
+  **Olivia**, **Contestia**, **THOR**, **DominoEX**, **MT63**, **MFSK** and **FSQ** (with directed messaging + images),
   **WSPR** (transmit and receive, with WSPRnet reporting and optional band
   hopping), receive-only **PI4** (the "Next Generation Beacon" propagation
   mode — 4-FSK, decoded from a rate-1/2 K=32 Fano search across every beacon
@@ -109,8 +110,14 @@ One binary, three ways to run it:
   email network, speaking B2F/FBB, LZHUF and the secure login natively (no Pat,
   no external modem). Mailbox with inbox / outbox / sent / archive, compose and
   reply, attachments, and the session transcript when something goes wrong.
-  Over the internet CMS today; AX.25 packet and ARDOP are the planned radio
-  transports.
+  Over the internet CMS, AX.25 packet to the RMS Packet gateways, or an HF ARQ
+  link on **Mercury** or **Data2G**; ARDOP is still to come.
+- **HF ARQ data modems** — **Mercury** (Rhizomatica's codec2-OFDM modem, the one
+  HERMES stations run) and **Data2G** (an OFDM modem with LDPC/polar codes and
+  hybrid ARQ), linked in from their own releases. Each has a panel with a
+  keyboard terminal, carries Winlink sessions, and can be offered on the usual
+  TNC command/data ports (8300/8301) so Pat, Winlink Express, BPQ or VarAC can
+  use the radio as their modem. Experimental: not yet tested on the air.
 - **Bandplan overlay** — a colour-coded strip along the bottom of the waterfall
   that labels allocations (ham bands, broadcast, CB, AM); it shows coarse bands
   when zoomed out and CW/digital/SSB sub-segments when zoomed into a ham band.
@@ -162,6 +169,14 @@ One binary, three ways to run it:
   filter bank or a transverter selector on a PlutoSDR, a LibreSDR, or any other
   front end without HPSDR's own seven-pin bus. See "T/R switch" in the user
   manual for what this cannot do.
+- **Station check** — one page (Settings → General → **STATION CHECK**) that
+  says what is and is not in order — callsign, radio link, receiver, input
+  level, audio, clock, lookups — with a button on each line that goes to where
+  it is fixed. A first start with no callsign is met by a **welcome
+  walkthrough**: callsign and grid, the radio (with the pitfalls of that kind of
+  radio, and live status), what to know before transmitting, the online
+  services, a tour of the features, and the check — reopened any time from
+  Settings → General → **WELCOME TOUR**.
 - **Persistence** — device, rates, gains, memories, band stacks, the FT8/FT4/FT2
   operator profile, network/QSL credentials, control bindings, and the logbook
   are all stored under `~/.config/sdroxide/`.
@@ -357,8 +372,16 @@ PSK/RTTY; the submode is chosen on each mode's setup page:
 
 - **Olivia** — a very robust MFSK chat mode with Walsh/Hadamard coding. Pick the
   tone count (2–64) and bandwidth (125–2000 Hz); 32/1000 and 16/500 are common.
+- **Contestia** — Olivia's engine with six-bit characters: twice the text
+  rate, the same tones and bandwidths.
 - **THOR** — DominoEX-family 18-tone incremental-FSK with convolutional FEC.
   Pick a submode (THOR4 … THOR32; THOR16 is the usual default).
+- **DominoEX** — THOR's 18-tone incremental-FSK without the FEC: one to three
+  nibbles of its own alphabet per character, nine speeds (4 … 88 and MICRO).
+- **MT63** — fldigi's 64-carrier Walsh-coded OFDM mode, wide and very robust
+  (2KS, 2KL and 500S).
+- **MFSK** — fldigi's IZ8BLY family, MFSK4 to MFSK128 with the two long
+  interleaves: one tone per symbol, a K=7 code and an interleaver.
 - **FSQ** — 33-tone incremental-FSK (speeds FSQ-2/3/4.5/6) with a dedicated panel
   for the **directed (FSQCALL)** layer: a **heard list**, a persistent **contacts**
   book, directed `CALL:message` sends, ALLCALL broadcast, an automatic reply to
@@ -376,6 +399,11 @@ left and a transmit compositor on the right:
 - **Receive** decodes incoming pictures scanline-by-scanline into the gallery;
   the VIS header sets the mode automatically (and pre-selects it for your next
   transmit). Received images are saved under `~/.config/sdroxide/sstv_rx/`.
+  Slant is corrected automatically: lines are placed along a line fitted
+  through the sync pulses, so a fade or a sender whose sound-card clock is off
+  does not shear the picture, and once the picture is complete it is decoded
+  again along the sync column of the whole image — the saved picture is the
+  straightened one.
 - **Transmit** from a strip of five image slots — click to select, double-click
   (or click an empty slot) to pick a file, which is auto-cropped/scaled to the
   mode's size. A multi-line message is overlaid on the image, **each line in a
@@ -532,7 +560,7 @@ starting sdroxide before the rig is fine:
   pure-Rust driver. **No SoapySDR and no libusb needed**, so it works in every
   build including the standard `.msi` and `.dmg`. Covers the R820T, R820T2 and
   R828D tuners, which is effectively every dongle still sold. HF works through
-  an RTL-SDR Blog V4's built-in upconverter, or on other sticks by direct
+  an RTL-SDR Blog V4's or V4L's built-in upconverter, or on other sticks by direct
   sampling the ADC's Q branch (the V3's HF port). Bias tee and ppm correction
   are on the Radio tab; see "RTL-SDR permissions" under Building.
   
@@ -783,12 +811,19 @@ starting sdroxide before the rig is fine:
   Without the loader sdroxide says so on screen rather than sitting on "waiting
   for spectrum" for ever.
 
-  **On an FDM-DUO the sample rate cannot be commanded.** The radio boots its own
-  FPGA, has no menu for the rate, and arrives in whatever mode it was left in
-  (192 kHz on a fresh one); there the Sample rate setting says how the stream is
-  *read*, and sdroxide measures the real throughput a couple of seconds in and
-  tells you on screen if the two disagree. See "ELAD permissions" under Building
-  for the Linux udev rule.
+  **On an FDM-DUO, rates above 192 kHz load ELAD's remote images.** The radio
+  boots its own 192 kHz FPGA image; choosing 384, 768, 1536, 3072 or 6144 kHz
+  (in Settings or with the **SPAN** chip on the top bar) loads the matching
+  image from ELAD's `ExtIOmc_ELAD_FDMDUO.dll`, which SDR Console or FDM-SW2
+  installs on Windows. On Linux or macOS, copy that file into sdroxide's
+  configuration folder. Going back to 192 kHz, or closing sdroxide, puts the
+  radio back in stand-alone. **Expect a short pause on every span change**:
+  the radio is closed and reopened, loading a wide image takes about 6.5 s (it
+  is roughly 800 KB sent over USB, then checked by the radio), and returning to
+  stand-alone takes about 3.5 s while the radio reboots its own image. Nothing is
+  written to the radio's flash or EEPROM, and a power cycle always brings it
+  back to stand-alone. See "ELAD permissions" under Building for the Linux udev
+  rule.
 
   **Not verified against hardware.** The whole backend is written from ELAD's own
   [gr-elad](https://github.com/ELADIT/gr-elad), the FDM-DUO manual's CAT chapter
@@ -1033,14 +1068,24 @@ transmitter has a single owner, and keying up locally always takes it back.
 Verified against WSJT-X (rig *TCI Client RX1*, PTT via CAT, TCI audio). See the
 user manual, §5.6.
 
+The same settings section has **TCI Client**. Turn that on and sdroxide dials
+out to another TCI server — 590Ctrl, at `127.0.0.1:50001` unless you change
+it — and sends the VFO whenever you tune. Tune the radio from its own knob and
+sdroxide's dial follows. That path is control only: no audio,
+no IQ, and it does not key the transmitter. If 590Ctrl is already listening on
+50001, leave sdroxide's own server off or move it to another port.
+
 ## Built-in Hamlib rigctld server
 
 Most amateur software reaches a radio through **Hamlib**, over the network
 protocol its `rigctld` daemon speaks. sdroxide serves that protocol directly, so
 **WSJT-X, fldigi, JS8Call, N1MM, Log4OM, GPredict and CQRLOG** can drive it with
 no extra daemon, no serial cable and no virtual COM port pair — frequency, mode
-and passband, PTT, VFO A/B and split, RIT/XIT, power and volume levels, the
-NB/NR/ANF/MUTE functions, and the VFO operations.
+and passband, PTT, VFO A/B and split, RIT/XIT, power, volume, RF gain,
+squelch, AGC and NR-strength levels, the NB/NR/ANF/MUTE functions, and the VFO
+operations. NR over rigctl keeps the engine chosen in the NR panel: `U NR 1`
+brings back the engine and strength last on, and the `NR` level sets only the
+strength. RF gain is the stage the Gain slider moves, 0 to 1 across its range.
 
 It is **off by default** — port 4532 is often already held by a real `rigctld`,
 and the protocol has no authentication — and lives on the **Servers** tab next
@@ -1058,6 +1103,25 @@ Push-to-talk ships **unbound** on purpose. One click binds hold-to-talk to
 Space, and a held PTT is released on key-up, on window focus loss, on a text
 field taking the keyboard, when the controller is unplugged, and after a
 configurable timeout.
+
+The **ELAD / WoodBoxRadio TMate 2** USB controller is supported directly, with
+no ELAD software or DLL: enable it under **Controls → ELAD TMate 2** and it is
+found by itself when plugged in. The main dial tunes, E1 and E2 drive volume and
+filter width, and the dial pushes and F1–F6 are bindable to any action. Windows
+and Linux; on Linux install `packaging/linux/60-sdroxide-tmate2.rules` so it can
+be opened without root. The LCD shows the frequency, mode and S-meter (output
+power while transmitting) and the A/B, RX/TX, NB, NR, AN, RIT and XIT legends.
+With a Hardrock amplifier connected the power is the amplifier's output;
+without one it is the radio's own, and a radio that reports no power leaves the
+bargraph empty while transmitting. The small display can show REFL or SWR
+instead, and there are bindable actions for the dial step and a tuning lock (with
+the LOCK LED). See the user manual, §6.4.4.
+
+Switching VFOs from the TM2 (the main-dial push, by default) tunes to whatever
+the other VFO last held, exactly as the on-screen A/B button does. After a
+transverter session that may be a VHF/UHF frequency the radio cannot receive
+on its own, and it is then pulled back into range with a warning. Press A→B
+once to give VFO B the current frequency.
 
 Bindings are stored with the *user interface*, not the engine, so a knob plugged
 into your laptop works against a remote radio over `--connect` too.
@@ -1115,8 +1179,8 @@ standard library as a separate package, but the usual symptom is that the native
 build works fine and the web client build fails on the missing target. Migrating
 to rustup is the shortest way out.
 
-The RADE digital-voice codec and the rtl_433 ISM decoders are vendored as git
-submodules, so clone with:
+The RADE digital-voice codec, the rtl_433 ISM decoders and the Mercury and
+Data2G data modems are vendored as git submodules, so clone with:
 
 ```sh
 git clone --recurse-submodules https://github.com/dividebysandwich/sdroxide
@@ -1128,7 +1192,12 @@ Both are built from source by `build.rs`, so a default build needs a C compiler
 and CMake — already in the package lists below. If you would rather not build
 rtl_433, `--no-default-features` leaves it out and SDRoxide falls back to its own
 ISM decoders; see [`crates/sdroxide-ism/PROVENANCE.md`](crates/sdroxide-ism/PROVENANCE.md)
-for what it is and what licence it carries.
+for what it is and what licence it carries. Mercury (GPL-3.0-or-later, with a
+codec2 subset under LGPL-2.1) and Data2G (Artistic-2.0, with Apache-2.0 parts)
+are always built; Data2G needs a C++20 compiler and CMake 3.24 or newer, and
+Mercury is left out of Windows builds made with MSVC. See
+[`crates/sdroxide-mercury/PROVENANCE.md`](crates/sdroxide-mercury/PROVENANCE.md)
+and [`crates/sdroxide-data2g/PROVENANCE.md`](crates/sdroxide-data2g/PROVENANCE.md).
 
 ### What depends on what
 
@@ -1657,7 +1726,7 @@ way.
 | `--freq <HZ>` | Center frequency in Hz (default: where the last session was left; `14200000` on a first run). |
 | `--rate <HZ>` | Sample rate in Hz (default: from config). |
 | `--gain <DB>` | Overall RX gain in dB (default: hardware AGC / moderate). |
-| `--mode <MODE>` | Initial mode, case-insensitive: `LSB USB CW AM SAM NFM WFM DRM ADS-B VDL2 AIS DIGU DIGL DSB ISB SPEC FT8 FT4 FT2 JS8 WSPR PI4 MSK144 JT65 JT9 FST4 Q65 FSK441 PSK RTTY RTTY-FM PACKET PACKET-HF APRS SSTV SSTV-FM RIFP WEFAX NAVTEX ACARS OLIVIA THOR FSQ ATCHAT HELL RFPAINT RADE HFDL`, and `"HD RADIO"` (the one name with a space in it, so it needs the quotes). Default: the mode the last session was left in. |
+| `--mode <MODE>` | Initial mode, case-insensitive: `LSB USB CW AM SAM NFM WFM DRM ADS-B VDL2 AIS DIGU DIGL DSB ISB SPEC FT8 FT4 FT2 JS8 WSPR PI4 MSK144 JT65 JT9 FST4 Q65 FSK441 PSK RTTY RTTY-FM PACKET PACKET-HF APRS SSTV SSTV-FM RIFP WEFAX NAVTEX ACARS OLIVIA THOR MT63 MFSK DOMINOEX CONTESTIA FSQ ATCHAT HELL RFPAINT RADE HFDL`, and `"HD RADIO"` (the one name with a space in it, so it needs the quotes). Default: the mode the last session was left in. |
 | `--antenna <NAME>` | RX antenna port, as the device names it (`LNAH`, `TX/RX`; see `--probe`). Default: the port the last session was left on. |
 | `--tx-antenna <NAME>` | TX antenna port, likewise (`BAND1`, `BAND2`). |
 | `--server` | Run as a server: HTTP web client + WebSocket streaming backend. |
@@ -1685,6 +1754,7 @@ them, plus PTT, band, mode, filter and much else, are rebindable on the
 | `M` | Toggle mute |
 | `N` | Toggle the noise blanker |
 | `F` | Fit the panadapter to the full device passband |
+| `Ctrl+K` / `⌘K` | Go to anything by name: a mode, band, window, settings page, switch, memory, or a typed frequency |
 
 ## Mouse operation
 
@@ -1743,6 +1813,15 @@ Corresponding Source.** Using sdroxide on your own machine changes nothing. The
 model is confined to the `sdroxide-deepcw` crate, and the wasm web client links
 none of it.
 
-The grey-line shade, the IBP beacon schedule, the meteor-shower calendar and the
-Kp history are adapted from ideas in
-[OpenHamClock](https://github.com/accius/openhamclock) (MIT).
+## Acknowledgements
+
+- [fldigi](https://sourceforge.net/projects/fldigi/) (GPL-3.0), Dave Freese
+  W1HKJ and the fldigi contributors: the reference for the keyboard modes,
+  among them MT63, MFSK, DominoEX/THOR, Olivia and the NAVTEX alphabet.
+- [OnAir](https://github.com/adswill/OnAir), GPL-3.0-or-later,
+  Copyright (C) 2026 Kristijonas Adomaitis and OnAir contributors: the DominoEX,
+  THOR and MFSK modems were written from its keyboard-mode family
+  (`core/src/hfdig/`).
+- [OpenHamClock](https://github.com/accius/openhamclock) (MIT): the grey-line
+  shade, the IBP beacon schedule, the meteor-shower calendar and the Kp history
+  are adapted from ideas in it.

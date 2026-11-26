@@ -144,11 +144,19 @@ pub struct EladSource {
     out: Option<(sdroxide_audio::AudioOutput, sdroxide_radio::rtrb::Producer<f32>)>,
     tx_resampler: Option<sdroxide_dsp::MonoResampler>,
     tx_scratch: Vec<f32>,
+    /// Amplitude applied to the TX audio: the Drive level, or the TUNE level
+    /// while tuning. The rig's power register is set from the power buttons
+    /// (MAX unless the operator picks less), so this is the fine control.
+    tx_audio_gain: f32,
 
     /// Mirrors of the front-end switches, so `current_gains` can answer without
     /// a round trip to the stream thread.
     attenuator: bool,
     preselector: bool,
+
+    /// [`EladConfig::hear_own_tx`]: keep reading the receiver through an over
+    /// sdroxide keyed, so the station's own signal is heard.
+    hear_own_tx: bool,
 
     /// Which of the two antenna sockets the receiver is on.
     ///
@@ -246,6 +254,11 @@ impl EladSource {
         audio_out: Option<&str>,
         center_hz: f64,
     ) -> anyhow::Result<Self> {
+        // Where a copy of ELAD's DLL can be put on a system neither ELAD
+        // program installs on — see `sdroxide_elad::remote`.
+        if let Ok(dir) = sdroxide_config::config_dir() {
+            sdroxide_elad::remote::set_dll_dir(dir);
+        }
         let handle = EladHandle::open(cfg, center_hz)?;
         let model = handle.model;
         let label = handle.label.clone();
@@ -332,7 +345,11 @@ impl EladSource {
                         .to_string(),
                 );
             }
-            match sdroxide_audio::start_output(audio_out, 48_000) {
+            match sdroxide_audio::start_output(
+                audio_out,
+                48_000,
+                sdroxide_types::AudioRouting::Both,
+            ) {
                 Ok((o, p)) => Some((o, p)),
                 Err(e) => {
                     tracing::warn!("ELAD TX audio device unavailable ({e}); receive only");
@@ -359,8 +376,10 @@ impl EladSource {
             out,
             tx_resampler,
             tx_scratch: Vec::new(),
+            tx_audio_gain: 1.0,
             attenuator: cfg.attenuator,
             preselector: cfg.preselector,
+            hear_own_tx: cfg.hear_own_tx,
             antenna: EladAntenna::default(),
             expect_freq: None,
             rig_vfo: Vfo::A,
@@ -381,6 +400,10 @@ impl EladSource {
         // `Protocol::clear_offsets`; this is the gateway's copy of it.
         if matches!(src.control, Control::Gateway) {
             src.handle.send_cat(sdroxide_cat::elad::vfo_frame(Vfo::A));
+            // Menu 34 to MAX, as the serial path does in `clear_offsets`:
+            // with the PC's USB audio as low as it is, any numbered step caps
+            // the output below what the radio is asked for.
+            src.handle.send_cat(sdroxide_cat::elad::tx_power_max_frame());
             // And its dial is read back, which is the only way this path sees
             // the knob turned. Not on the serial path, where the CAT poll
             // already reports it.
@@ -398,6 +421,14 @@ impl EladSource {
 
     pub fn model(&self) -> Model {
         self.model
+    }
+
+    /// Whether the receiver is read through an over sdroxide keyed — the
+    /// operator's choice to hear their own signal ([`EladConfig::hear_own_tx`]).
+    /// The DDC streams through an over either way; this only decides whether
+    /// the engine keeps listening to it.
+    pub fn hears_own_tx(&self) -> bool {
+        self.hear_own_tx && self.can_transmit()
     }
 
     /// Whether the rig can be keyed at all — which is the question the caps'
@@ -634,8 +665,37 @@ impl IqSource for EladSource {
         Ok(pairs)
     }
 
+    /// A centre of its own — the receiver's own LO (the engine leaves it alone
+    /// while it reports its centre as the dial) — so the engine may centre the I/Q
+    /// on a resting dial (`Engine::recentre_after_dwell`).
+    fn recentre_on_dwell(&self) -> bool {
+        true
+    }
+
+    /// What is waiting and no more: an over the receiver is read through
+    /// ([`EladConfig::hear_own_tx`]) owes the transmitter a block every 10 ms,
+    /// and [`Self::read`]'s nap on an empty ring would come out of that.
+    fn read_available(&mut self, buf: &mut [Complex32]) -> Result<usize> {
+        let need = buf.len() * 2;
+        if self.rx_scratch.len() < need {
+            self.rx_scratch.resize(need, 0.0);
+        }
+        let pairs = self.handle.rx_read(&mut self.rx_scratch[..need]) / 2;
+        for (p, out) in buf.iter_mut().enumerate().take(pairs) {
+            *out = Complex32::new(self.rx_scratch[2 * p], self.rx_scratch[2 * p + 1]);
+        }
+        Ok(pairs)
+    }
+
     fn describe(&self) -> String {
         self.label.clone()
+    }
+
+    /// The samples arrive multiplied by the radio's calibration scale, so a
+    /// full-scale converter sample is that scale, not 1.0 — without this the
+    /// overload meter lit OVL at a raw −12 to −23 dBFS on an FDM-DUO.
+    fn sample_full_scale(&self) -> f32 {
+        self.handle.sample_full_scale()
     }
 
     /// The attenuator, plus a pseudo-element carrying the pre-selection filter
@@ -705,6 +765,34 @@ impl IqSource for EladSource {
             return String::new();
         }
         self.antenna.label().to_string()
+    }
+
+    /// The transverter port (menu 33 `TX OUT`): `Some(true)` while the rig
+    /// sends its transmit out of the 0 dBm RF OUT SMA instead of the PA.
+    ///
+    /// Carried as the receiving-antenna flag because it is one more port, in
+    /// or out, beside the socket selector — the panel shows it as the XVTR
+    /// chip. Only with a CAT serial port: the gateway path cannot read the
+    /// setting back, and a chip that cannot say where the power is going is
+    /// worse than none. `None` until the rig has answered `TT;`.
+    fn rx_antenna(&self) -> Option<bool> {
+        match &self.control {
+            Control::Serial(cat) => cat.rx_antenna(),
+            _ => None,
+        }
+    }
+
+    fn set_rx_antenna(&mut self, on: bool) -> Result<()> {
+        if let Control::Serial(cat) = &self.control {
+            cat.set_rx_antenna(on);
+        }
+        Ok(())
+    }
+
+    fn reread_rx_antenna(&mut self) {
+        if let Control::Serial(cat) = &self.control {
+            cat.reread_antenna();
+        }
     }
 
     // ── Rig control ──────────────────────────────────────────────────────────
@@ -793,19 +881,23 @@ impl IqSource for EladSource {
                 // The ELAD family asks for no transmit state (see
                 // `Protocol::tx_state_requests`), so this never arrives — but
                 // the day it does, it means the same thing here as anywhere.
-                sdroxide_cat::CatUpdate::Ptt(on) => out.push(ControlUpdate::RigTx(on)),
+                sdroxide_cat::CatUpdate::Ptt(on) => {
+                    sdroxide_elad::set_transmitting(on || self.keyed);
+                    out.push(ControlUpdate::RigTx(on))
+                }
+                // Where the transmit goes — the PA, or the 0 dBm RF OUT port
+                // for a transverter. See `rx_antenna` for why it travels as
+                // this flag.
+                sdroxide_cat::CatUpdate::RxAntenna(on) => out.push(ControlUpdate::RxAntenna(on)),
                 // The meters arrive on their own telemetry channels, not here;
                 // and the ELAD dialect has no squelch command, so that read is
                 // never asked for either.
-                //
-                // Nor has an FDM-DUO a separate receiving antenna: its two
-                // sockets are a choice between them, which is `Antenna` above.
                 sdroxide_cat::CatUpdate::Swr(_)
                 | sdroxide_cat::CatUpdate::Alc(_)
                 | sdroxide_cat::CatUpdate::Po(_)
                 | sdroxide_cat::CatUpdate::FwdW(_)
+                | sdroxide_cat::CatUpdate::RflW(_)
                 | sdroxide_cat::CatUpdate::Squelch(_)
-                | sdroxide_cat::CatUpdate::RxAntenna(_)
                 | sdroxide_cat::CatUpdate::Signal(_) => {}
             }
         }
@@ -862,8 +954,29 @@ impl IqSource for EladSource {
     fn set_tx_freq_hz(&mut self, _hz: f64) {}
 
     fn set_tx_drive(&mut self, frac: f64) {
+        match &self.control {
+            Control::Serial(cat) => {
+                if cat.power_by_audio() {
+                    self.tx_audio_gain = cat.audio_gain_for(frac as f32);
+                }
+                cat.set_power(frac as f32);
+            }
+            // The gateway pins menu 34 at MAX as it opens, so the audio level
+            // is the only power control left here too.
+            Control::Gateway => {
+                self.tx_audio_gain = sdroxide_cat::audio_gain_for_power(
+                    frac.clamp(0.0, 1.0) as f32 * sdroxide_cat::elad::DUO_AUDIO_POWER_CEILING,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    /// Menu 34, from the power buttons beside Drive. Serial only: the buttons
+    /// are offered only where a Rig control port is set.
+    fn set_power_step(&mut self, code: u8) {
         if let Control::Serial(cat) = &self.control {
-            cat.set_power(frac as f32);
+            cat.set_power_step(code);
         }
     }
 
@@ -893,6 +1006,10 @@ impl IqSource for EladSource {
         // to land before the key does: the VFO is the only thing that decides
         // what frequency the over goes out on.
         self.keyed = true;
+        // Before the key: an FDM-DUO's wide image is not loaded, and the radio
+        // not put back in stand-alone, while it transmits — the transmitter
+        // goes through the same FPGA (see `sdroxide_elad::remote`).
+        sdroxide_elad::set_transmitting(true);
         self.command_freq(center_hz);
         self.command_ptt(true);
         Ok(self.out.as_ref().map(|(o, _)| o.sample_rate).unwrap_or(48_000.0))
@@ -900,6 +1017,7 @@ impl IqSource for EladSource {
 
     fn tx_end(&mut self) -> Result<()> {
         self.command_ptt(false);
+        sdroxide_elad::set_transmitting(false);
         // Give the receive window its centre back, in that order: the VFO is
         // moved once the transmitter is off, never while it is on. Without
         // this the panadapter would spend the rest of the session looking at
@@ -928,9 +1046,10 @@ impl IqSource for EladSource {
             Some(rs) => rs.push(audio, &mut self.tx_scratch),
             None => self.tx_scratch.extend_from_slice(audio),
         }
+        let gain = self.tx_audio_gain;
         for &s in &self.tx_scratch {
             for _ in 0..2 {
-                let mut v = s;
+                let mut v = s * gain;
                 let mut tries = 0u32;
                 while let Err(sdroxide_radio::rtrb::PushError::Full(x)) = producer.push(v) {
                     v = x;
@@ -976,10 +1095,21 @@ impl IqSource for EladSource {
         // a needle standing. With no serial link there is no meter, and the
         // engine falls back to measuring the I/Q itself, which for this
         // interface is a perfectly good answer.
+        //
+        // Read every time, so the answers don't pile up, but used only at the
+        // DUO's stand-alone 192 kHz. On a wide image (384 kHz and up) the
+        // DUO's own `SM` is not the passband being listened to: AJ3G found
+        // the S-meter and the TMate 2 reading something else in the band at
+        // 1.5 MHz, "vastly different" from stand-alone (17 Nov 2026). There
+        // the engine measures its own receiver after its filter instead, as
+        // Hardrock Panel does (its decision 138).
         if let Control::Serial(cat) = &self.control
             && let Some(dbm) = cat.poll_signal()
         {
             self.last_signal = Some((std::time::Instant::now(), dbm));
+        }
+        if !rig_meter_is_the_passband(self.handle.sample_rate_hz) {
+            return None;
         }
         self.last_signal.filter(|(at, _)| at.elapsed() < self.signal_max_age).map(|(_, dbm)| dbm)
     }
@@ -990,13 +1120,28 @@ impl IqSource for EladSource {
     /// as needing a reopen so the engine reconnects on its own — which is what
     /// makes replugging one Just Work rather than needing Apply pressed.
     fn needs_reopen(&self) -> bool {
-        !self.handle.is_alive() || self.handle.silent_for() >= SILENCE_BEFORE_REOPEN
+        !self.handle.is_alive()
+            || self.handle.silent_for() >= SILENCE_BEFORE_REOPEN
+            || self.handle.wants_reopen()
     }
 
     /// Hand the device back before the engine opens its replacement. Without
     /// this, changing anything in Settings → Radio on a running ELAD fails with
     /// "held by another program" — the other program being us.
     fn release(&mut self) {
+        // The CAT serial port too: it is exclusive, and the replacement opens
+        // it again straight away. Dropping the handle only asks its thread to
+        // stop, so a B/W change (a reopen) found COM still held by this one,
+        // got no answer and lost the control link. Same fix as issue #15.
+        if let Control::Serial(cat) = &mut self.control {
+            cat.release();
+        }
+        // The transmit guard is process-wide: a source let go while keyed
+        // would otherwise refuse every later wide open until a restart.
+        if self.keyed {
+            self.keyed = false;
+            sdroxide_elad::set_transmitting(false);
+        }
         self.handle.release();
     }
 
@@ -1014,12 +1159,29 @@ impl IqSource for EladSource {
         }
         let mut parts = self.status.clone();
         parts.extend(late.iter().cloned());
-        parts.push(
-            "ELAD support is new, and only receiving on an FDM-DUO has been run on a \
-             real radio. If it misbehaves, Settings → Radio has a Copy diagnostic \
-             report button."
-                .to_string(),
-        );
-        Some(parts.join(" — "))
+        // No standing "ELAD support is new" notice here: this is shown at
+        // every open, so a SPAN change put it up again each time and held up
+        // the switch behind it (AJ3G). Settings → Radio already says it.
+        (!parts.is_empty()).then(|| parts.join(" — "))
+    }
+}
+
+/// Whether the DUO's own S-meter (`SM`) measures what is being listened to:
+/// only on its stand-alone image. A wide image is read by sdroxide's own
+/// receiver, which measures its passband itself.
+fn rig_meter_is_the_passband(rate_hz: f64) -> bool {
+    rate_hz <= f64::from(sdroxide_elad::remote::STANDALONE_RATE_HZ)
+}
+
+#[cfg(test)]
+mod meter_tests {
+    use super::rig_meter_is_the_passband;
+
+    #[test]
+    fn the_rigs_s_meter_is_used_only_at_192k() {
+        assert!(rig_meter_is_the_passband(192_000.0));
+        for wide in [384_000.0, 768_000.0, 1_536_000.0] {
+            assert!(!rig_meter_is_the_passband(wide), "{wide}");
+        }
     }
 }

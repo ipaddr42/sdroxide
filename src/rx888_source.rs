@@ -23,12 +23,13 @@
 //!   achieved centre is reported through [`IqSource::poll_control`] — see
 //!   [`achieved_center_hz`].
 
+use sdroxide_rx888::device::{ad8370_code_in, ad8370_db_for, att_code_for, att_db_for};
 use std::time::Duration;
 
 use sdroxide_radio::{Complex32, ControlUpdate, IqSource, Result};
 use sdroxide_rx888::band::{self, Band, BandState};
 use sdroxide_rx888::{Rx888Handle, Settings};
-use sdroxide_types::Rx888Config;
+use sdroxide_types::{Direction, GainElement, Rx888Config};
 
 /// How long the receiver may deliver nothing before the link counts as dead.
 /// Matches the RTL-SDR backend: this is a local USB device, so there is no
@@ -98,6 +99,9 @@ pub struct Rx888Source {
     center: f64,
     label: String,
     vga_db: f64,
+    /// The VGA's range as last asked for, reported back as a pseudo-gain so
+    /// the top bar's chip reads what is in force.
+    vga_range: sdroxide_rx888::device::VgaRange,
     att_db: f64,
     bias_tee: bool,
     bias_tee_vhf: bool,
@@ -141,6 +145,7 @@ impl Rx888Source {
             center: center_hz,
             label,
             vga_db: cfg.vga_db,
+            vga_range: Default::default(),
             att_db: cfg.attenuator_db,
             bias_tee: cfg.bias_tee_hf,
             bias_tee_vhf: cfg.bias_tee_vhf,
@@ -169,6 +174,39 @@ impl Rx888Source {
     /// The ranges this receiver can reach, HF and — where it has a tuner — VHF.
     pub fn freq_ranges(&self) -> Vec<(f64, f64)> {
         sdroxide_rx888::band::freq_ranges(self.adc_rate_hz(), self.vhf_capable())
+    }
+
+    /// The receive gain stages this receiver offers: the HF chain's VGA and
+    /// attenuator, and the R828D's gain where there is a tuner.
+    ///
+    /// Published once in the capabilities and again after every retune
+    /// ([`IqSource::learned_rx_gains`]). The list itself never changes with
+    /// the band; what the retune answer buys is the engine re-reading
+    /// [`IqSource::current_gains`], which carries the band the dial has just
+    /// moved the receiver onto.
+    pub fn rx_gain_elements(&self) -> Vec<GainElement> {
+        let mut gains = vec![
+            // The AD8370's vernier is linear in voltage, so the dB step
+            // varies; a request is snapped to the nearest code and reported
+            // back, which makes a fine slider honest enough.
+            GainElement::db(Rx888Config::VGA_ELEMENT, Direction::Rx, -6.0, 34.0, 0.5),
+            GainElement::db(Rx888Config::ATT_ELEMENT, Direction::Rx, -31.5, 0.0, 0.5),
+        ];
+        // Only offer the tuner's gain on a receiver that has one, so the control
+        // does not appear on a board where it would do nothing.
+        if self.vhf_capable() {
+            gains.push(
+                // 29 discrete steps, snapped and reported back like the two above.
+                GainElement::db(
+                    Rx888Config::TUNER_GAIN_ELEMENT,
+                    Direction::Rx,
+                    0.0,
+                    Rx888Config::TUNER_GAIN_MAX_DB,
+                    0.1,
+                ),
+            );
+        }
+        gains
     }
 }
 
@@ -230,6 +268,14 @@ impl IqSource for Rx888Source {
         Ok(pairs)
     }
 
+    /// A centre of its own — the downconverter moves for nothing; the driver clamps
+    /// the centre to what its half-spectrum allows, so at the band's ends the
+    /// window comes as far as it can — so the engine may centre the I/Q on a
+    /// resting dial (`Engine::recentre_after_dwell`).
+    fn recentre_on_dwell(&self) -> bool {
+        true
+    }
+
     fn describe(&self) -> String {
         self.label.clone()
     }
@@ -245,6 +291,10 @@ impl IqSource for Rx888Source {
             Rx888Config::VGA_ELEMENT => {
                 self.vga_db = db;
                 self.handle.set_vga_db(db);
+            }
+            Rx888Config::VGA_RANGE_ELEMENT => {
+                self.vga_range = sdroxide_rx888::device::VgaRange::from_code(db);
+                self.handle.set_vga_range(self.vga_range);
             }
             Rx888Config::ATT_ELEMENT => {
                 self.att_db = db;
@@ -270,18 +320,40 @@ impl IqSource for Rx888Source {
         Ok(())
     }
 
+    /// Asked by the engine after every retune. The list is the one the
+    /// capabilities carry; answering at all is what makes the engine re-read
+    /// [`Self::current_gains`] there, and with it the band the automatic
+    /// HF/VHF crossover may just have switched to.
+    // Why: HDZ 2026-11-15: „wenn der Modus umschaltet, dann muss ein anderer
+    //      Regler ins Bedienpanel“
+    fn learned_rx_gains(&self) -> Option<Vec<GainElement>> {
+        Some(self.rx_gain_elements())
+    }
+
     fn current_gains(&self) -> Vec<(String, f64)> {
         vec![
-            // Report what the hardware settled on where it has said so, since
-            // both stages quantise: the VGA onto a linear voltage vernier and
-            // the attenuator onto a 0.5 dB grid.
+            // What the hardware is programmed with, since both stages
+            // quantise: the VGA onto a linear voltage vernier — and, with a
+            // range forced, onto that range's span — and the attenuator onto
+            // a 0.5 dB grid. Worked out here from the request rather than
+            // read from the stream thread's report: the engine asks right
+            // after the request, before the thread has applied it, and the
+            // thread never filled that report anyway, so the bar echoed the
+            // request (a VGA forced LOW read 30 dB while running 16.9).
+            // Why: HDZ 2026-11-09: "da stimmt was nicht am Treiber und
+            //      Visual".
             (
                 Rx888Config::VGA_ELEMENT.to_string(),
-                self.handle.effective_vga_db().unwrap_or(self.vga_db),
+                ad8370_db_for(ad8370_code_in(self.vga_db, self.vga_range)),
             ),
+            (Rx888Config::ATT_ELEMENT.to_string(), att_db_for(att_code_for(self.att_db))),
+            (Rx888Config::VGA_RANGE_ELEMENT.to_string(), self.vga_range.code()),
+            // The front end in force, so the top bar can show the stages that
+            // act on it: ATT and VGA on HF, the tuner gain on VHF. From the
+            // band mirror the centre report already trusts.
             (
-                Rx888Config::ATT_ELEMENT.to_string(),
-                self.handle.effective_att_db().unwrap_or(self.att_db),
+                Rx888Config::VHF_ELEMENT.to_string(),
+                f64::from(u8::from(self.band_state.band == Band::Vhf)),
             ),
         ]
     }

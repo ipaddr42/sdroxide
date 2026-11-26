@@ -9,6 +9,7 @@
 //! one piece of space weather the *main* window shows, so the main window keeps
 //! them current itself rather than waiting for the 3D view to be opened.
 
+use crate::i18n::tr;
 use eframe::egui;
 
 // The traffic layer only exists where the 3D window does.
@@ -159,7 +160,13 @@ impl SdroxideApp {
         // Ask again on the hour. The worker returns the cached copy without a
         // request when it is still current, so this interval is when to *look*
         // rather than when to fetch — the publisher's limit is enforced there.
-        if self.band_conditions_fetch.is_none() && now_t >= self.band_conditions_due {
+        // Switched off, nothing is asked for — and the due time is left alone,
+        // so switching it back on fetches on the next frame rather than within
+        // the hour.
+        if self.ui_settings.band_conditions_download
+            && self.band_conditions_fetch.is_none()
+            && now_t >= self.band_conditions_due
+        {
             self.band_conditions_due = now_t + 3600.0;
             self.band_conditions_fetch = persist::spawn_band_conditions_fetch();
         }
@@ -185,7 +192,7 @@ impl SdroxideApp {
         });
     }
 
-    /// The ☀ 3D chip: the solar-system view, in whichever window the platform
+    /// The SOLAR chip: the solar-system view, in whichever window the platform
     /// gives us.
     ///
     /// Natively that is a second OS window this process owns, so the chip is a
@@ -197,13 +204,11 @@ impl SdroxideApp {
     /// `extra` stretches the chip past its label, like the rest of the
     /// condensed Display box's row; every other caller passes 0.
     pub(in crate::app) fn solar_button(&mut self, ui: &mut egui::Ui, extra: f32) {
-        let label = super::top_bar::DISPLAY_VIEW_CHIPS[0];
+        let label = super::top_bar::SOLAR_CHIP;
         #[cfg(not(target_arch = "wasm32"))]
         {
             if super::top_bar::chip_stretched(ui, self.solar.open, label, extra)
-                .on_hover_text(
-                    "Solar system 3D view — Sun, Earth, Moon, sunspots and CMEs (separate window)",
-                )
+                .on_hover_text(tr!("solarbtn-solar-system-3d-view-sun"))
                 .clicked()
             {
                 self.solar.open = !self.solar.open;
@@ -212,9 +217,7 @@ impl SdroxideApp {
         #[cfg(target_arch = "wasm32")]
         {
             if super::top_bar::chip_stretched(ui, false, label, extra)
-                .on_hover_text(
-                    "Solar system 3D view — Sun, Earth, Moon, sunspots and CMEs (new browser tab)",
-                )
+                .on_hover_text(tr!("solarbtn-solar-system-3d-view-sun-2"))
                 .clicked()
             {
                 ui.ctx().open_url(egui::OpenUrl::new_tab("?view=solar"));

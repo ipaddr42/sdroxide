@@ -54,7 +54,13 @@ use tracing::debug;
 fn mode_name(m: Mode) -> &'static str {
     match m {
         Mode::Lsb => "LSB",
-        Mode::Usb | Mode::Spec | Mode::Sstv | Mode::Wefax | Mode::Navtex | Mode::RfPaint => "USB",
+        Mode::Usb
+        | Mode::Spec
+        | Mode::Hfdl
+        | Mode::Sstv
+        | Mode::Wefax
+        | Mode::Navtex
+        | Mode::RfPaint => "USB",
         Mode::Cw => "CW",
         Mode::Am | Mode::Sam | Mode::Drm | Mode::Acars => "AM",
         Mode::Dsb => "DSB",
@@ -65,7 +71,7 @@ fn mode_name(m: Mode) -> &'static str {
         // No rig has an ADS-B mode and none ever will: the dial is at
         // 1090 MHz. Grouped with FM so nothing downstream has to special-case
         // a mode a radio can neither be put into nor report back.
-        Mode::Wfm | Mode::Adsb | Mode::Vdl2 | Mode::Ais | Mode::Hfdl | Mode::HdRadio => "WFM",
+        Mode::Wfm | Mode::Adsb | Mode::Vdl2 | Mode::Ais | Mode::HdRadio => "WFM",
         // Data over FM rather than over a sideband: the carrier is the signal's
         // centre, not one edge of it.
         Mode::Rifp | Mode::Packet | Mode::Aprs | Mode::SstvFm | Mode::RttyFm => "PKTFM",
@@ -87,10 +93,17 @@ fn mode_name(m: Mode) -> &'static str {
         | Mode::Rtty
         | Mode::Olivia
         | Mode::Thor
+        | Mode::Contestia
+        | Mode::DominoEx
+        | Mode::Mfsk
+        | Mode::Mt63
         | Mode::Fsq
         | Mode::Hell
         | Mode::PacketHf
+        | Mode::Mercury
+        | Mode::Data2g
         | Mode::AtChat
+        | Mode::Jtty
         | Mode::Rade => "PKTUSB",
     }
 }
@@ -240,11 +253,14 @@ impl Protocol for Rigctld {
     }
 
     fn set_mode(&mut self, m: Mode) -> Vec<u8> {
-        // Passband 0 is Hamlib's "leave the filter alone" — the rig's own
-        // default for the mode. sdroxide's filter width reaches the radio
-        // through `set_filter` on the native profiles and not at all here, so
-        // there is nothing to say about it and every reason not to guess.
-        cmd(&format!("M {} 0", mode_name(m)))
+        // Passband -1 is Hamlib's RIG_PASSBAND_NOCHANGE: leave the operator's
+        // filter as it is. 0 is RIG_PASSBAND_NORMAL, which makes the backend
+        // set the mode's default width and so reset the rig's filter on every
+        // band or mode change (#945). sdroxide's filter width reaches the
+        // radio through `set_filter` on the native profiles and not at all
+        // here, so there is nothing to say about it and every reason not to
+        // guess.
+        cmd(&format!("M {} -1", mode_name(m)))
     }
 
     fn ptt(&self, on: bool) -> Vec<u8> {
@@ -412,7 +428,7 @@ mod tests {
         // pipelined poll cannot tell one bare number from another.
         let mut r = Rigctld::new();
         assert_eq!(text(r.set_freq(14_074_000.0)), "+F 14074000\n");
-        assert_eq!(text(r.set_mode(Mode::Usb)), "+M USB 0\n");
+        assert_eq!(text(r.set_mode(Mode::Usb)), "+M USB -1\n");
         assert_eq!(text(r.ptt(true)), "+T 1\n");
         assert_eq!(text(r.ptt(false)), "+T 0\n");
         assert_eq!(frames(r.poll_requests()), vec!["+f\n", "+m\n"]);
@@ -538,7 +554,7 @@ mod tests {
         assert!(parse_str(&mut r, "get_mode:\nMode: RTTY\nPassband: 300\nRPRT 0\n").is_empty());
         // Synchronous AM is this side's own detector on the rig's plain AM, so
         // the rig goes to `AM` either way and its sync setting is not followed.
-        assert_eq!(text(r.set_mode(Mode::Sam)), "+M AM 0\n");
+        assert_eq!(text(r.set_mode(Mode::Sam)), "+M AM -1\n");
         assert!(parse_str(&mut r, "get_mode:\nMode: AMS\nPassband: 6000\nRPRT 0\n").is_empty());
         // Every mode this profile does command has to read back as itself.
         for m in [

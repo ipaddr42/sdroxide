@@ -109,6 +109,193 @@ pub struct RxState {
     /// and read from the main receiver alone — the sub receiver *is* the other
     /// ear, and claims it whenever it is running.
     pub binaural: bool,
+    /// Hum filter on the listener audio: a high-pass that takes 50/60 Hz mains
+    /// hum and its first harmonics (`sdroxide_dsp::HumFilter`). Appended for
+    /// the usual reason — postcard numbers fields by position.
+    #[serde(default)]
+    pub hum_filter: bool,
+    /// SK filter on the listener audio: each FFT bin's gain from its spectral
+    /// kurtosis, so steady noise is cut and what comes and goes is kept
+    /// (`sdroxide_dsp::SkFilter`). Appended for the same reason.
+    #[serde(default)]
+    pub sk_filter: bool,
+    /// The SK filter's time constant, in seconds: long, a curve that settles
+    /// into the channel; short (0.1 s), a gate on the syllables as well.
+    #[serde(default = "sk_filter_default_tau")]
+    pub sk_filter_tau_s: f32,
+    /// How fast an SK bin opens when it becomes active, and how fast it closes
+    /// once it is not, in seconds. A long close leaves each syllable a tail in
+    /// the bins it used — HDZ: "wie in der Tropfsteinhöhle".
+    #[serde(default = "sk_filter_default_open")]
+    pub sk_filter_open_s: f32,
+    #[serde(default = "sk_filter_default_close")]
+    pub sk_filter_close_s: f32,
+    /// Bins either side the SK mask is smoothed over (1 to start with).
+    #[serde(default = "sk_filter_default_width")]
+    pub sk_filter_width: u8,
+    /// Run the SK filter behind the NR engine instead of ahead of the AGC:
+    /// HDZ heard it as a post-processor that lifts the formants RNN and DFNR
+    /// leave ("Variante B, Reihung gedreht"). On to start with: all four
+    /// presets were tuned behind NR.
+    // Why: HDZ 2026-11-11: "in NR der SK-Filter sollte 'nach NR' als Default
+    //      haben".
+    #[serde(default = "sk_filter_default_after_nr")]
+    pub sk_filter_after_nr: bool,
+    /// Gain added right after the SK filter, in dB ([`SK_FILTER_BOOST_RANGE_DB`]).
+    /// The filter only takes level away — noise bins down to −20 dB, the rest
+    /// at unity — and behind NR it also sits behind the AGC, so nothing puts
+    /// the level back: the result can be very quiet. Ahead of the AGC the
+    /// AGC restores it, so the boost only applies behind NR. A soft limiter
+    /// keeps a boosted peak off full scale. [`SK_FILTER_DEFAULT_BOOST_DB`] to
+    /// start with, also for a state stored before the field existed.
+    // Why: HDZ 2026-11-13: "beim SK würde ich gerne einen kleinen
+    //      Lautstärke-Booster noch dazu haben, weil das Ergebnis sehr leise
+    //      sein kann"; "plus 5 dB Defaultwert".
+    #[serde(default = "sk_filter_default_boost")]
+    pub sk_filter_boost_db: f32,
+    /// NFM "FM-Decrackle": the click eliminator that takes out the 2π phase
+    /// slips a weak FM signal turns into crackle, ~1 ms look-ahead. Ignored
+    /// outside NFM.
+    #[serde(default = "fm_decrackle_default_on")]
+    pub fm_decrackle: bool,
+    /// NFM de-emphasis, 6 dB per octave above 300 Hz. Ignored outside NFM.
+    #[serde(default = "fm_decrackle_default_on")]
+    pub fm_deemph: bool,
+    /// How deep the magnitude must dip, as a share of its mean over ±1 ms, for
+    /// a phase jump to count as a slip. Higher repairs more.
+    #[serde(default = "fm_decrackle_default_dip")]
+    pub fm_decrackle_dip: f32,
+    /// What SAM hears after its carrier loop: both sidebands as always, the
+    /// two combined frequency by frequency against selective fading (MRC, the
+    /// start), or one sideband alone against an interferer on the other side.
+    /// Ignored outside SAM.
+    #[serde(default)]
+    pub sam_sideband: SamSideband,
+    /// How long MRC averages each sideband's quality, in seconds: one of
+    /// [`SAM_MRC_TAU_CHOICES_S`]. Shorter follows fast fading, longer is
+    /// steadier. Ignored by DSB, USB and LSB.
+    #[serde(default = "sam_mrc_default_tau")]
+    pub sam_mrc_tau_s: f32,
+}
+
+/// MRC's averaging times on offer, and the one to start with.
+// Why three steps, not a field: HDZ 2026-11-16, after a τ field from 0.05 to
+//      1 s: "der Zeitregler hat kaum Auswirkungen, 0.2 sek wäre universell",
+//      then "die Zeiten kannst du mit 0.2 sek und 0.5 und 1 sek togglebar
+//      machen". On the bench 0.1 to 0.25 s lay within 0.23 dB of each other.
+pub const SAM_MRC_TAU_CHOICES_S: [f32; 3] = [0.2, 0.5, 1.0];
+pub const SAM_MRC_DEFAULT_TAU_S: f32 = 0.2;
+
+fn sam_mrc_default_tau() -> f32 {
+    SAM_MRC_DEFAULT_TAU_S
+}
+
+/// The offered averaging time nearest to `tau_s` (the start for NaN).
+pub fn sam_mrc_tau_snap(tau_s: f32) -> f32 {
+    if !tau_s.is_finite() {
+        return SAM_MRC_DEFAULT_TAU_S;
+    }
+    SAM_MRC_TAU_CHOICES_S
+        .into_iter()
+        .min_by(|a, b| (a - tau_s).abs().total_cmp(&(b - tau_s).abs()))
+        .unwrap_or(SAM_MRC_DEFAULT_TAU_S)
+}
+
+/// SAM's sidebands after the carrier loop. All but [`SamSideband::Both`] go
+/// through the per-frequency combiner and the level-steered carrier loop
+/// (`sdroxide_dsp` `sam_mrc`), about 27 ms of delay; `Both` is plain SAM, the
+/// unchanged detector.
+//
+// Why the four: HDZ 2026-11-16: "neben SAM MRC noch SAM USB und SAM LSB, damit
+//      wir da alle SAM-Varianten haben".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum SamSideband {
+    /// Both sidebands with equal weight: plain SAM.
+    Both,
+    /// Both, combined per frequency by how well each came through.
+    #[default]
+    Mrc,
+    /// The upper sideband alone.
+    Upper,
+    /// The lower sideband alone.
+    Lower,
+}
+
+impl SamSideband {
+    /// Display order of the picker.
+    pub const ALL: [SamSideband; 4] =
+        [SamSideband::Both, SamSideband::Mrc, SamSideband::Upper, SamSideband::Lower];
+}
+
+/// FM-Decrackle sensitivity: the bench optimum, and the range the NR menu
+/// offers. The share is a window's minimum magnitude against its mean, so from
+/// about 1 the test holds everywhere and only the phase jump is left. On the
+/// bench (NFM, 5.4 kHz filter, ±2 kHz deviation) a clean signal is left
+/// untouched up to 0.7 and loses 22 → 15 dB SINAD at 0.8 (fast modulation
+/// taken for slips); the top sits one step short of that.
+//
+// Why: HDZ 2026-11-10: "am festen Träger könnte noch ne Schippe mehr drauf"
+//      (0.3 → 0.5); 2026-11-11: "0.5 habe ich selber gehört und es war gut",
+//      top at 0.6.
+pub const FM_DECRACKLE_DEFAULT_DIP: f32 = 0.2;
+pub const FM_DECRACKLE_DIP_RANGE: (f32, f32) = (0.1, 0.6);
+
+fn fm_decrackle_default_on() -> bool {
+    true
+}
+
+fn fm_decrackle_default_dip() -> f32 {
+    FM_DECRACKLE_DEFAULT_DIP
+}
+
+/// Whether the SK filter runs behind the NR engine to start with.
+pub const SK_FILTER_DEFAULT_AFTER_NR: bool = true;
+
+/// The SK boost the NR menu offers, in dB.
+pub const SK_FILTER_BOOST_RANGE_DB: (f32, f32) = (0.0, 18.0);
+/// The SK boost to start with, in dB.
+pub const SK_FILTER_DEFAULT_BOOST_DB: f32 = 5.0;
+
+fn sk_filter_default_boost() -> f32 {
+    SK_FILTER_DEFAULT_BOOST_DB
+}
+
+fn sk_filter_default_after_nr() -> bool {
+    SK_FILTER_DEFAULT_AFTER_NR
+}
+
+/// The SK filter's time constant to start with, in seconds (HDZ 2026-11-10:
+/// "tau einstellbar, 0.1 ist gut").
+pub const SK_FILTER_DEFAULT_TAU_S: f32 = 0.1;
+/// The time constants the NR menu offers, in seconds.
+pub const SK_FILTER_TAU_RANGE_S: (f32, f32) = (0.05, 10.0);
+
+fn sk_filter_default_tau() -> f32 {
+    SK_FILTER_DEFAULT_TAU_S
+}
+
+/// The SK filter's open and close times to start with, in seconds, and their
+/// ranges in the NR menu. Close starts long, so the filter sounds as it did
+/// before it had the control.
+pub const SK_FILTER_DEFAULT_OPEN_S: f32 = 0.01;
+pub const SK_FILTER_DEFAULT_CLOSE_S: f32 = 1.0;
+pub const SK_FILTER_OPEN_RANGE_S: (f32, f32) = (0.005, 1.0);
+pub const SK_FILTER_CLOSE_RANGE_S: (f32, f32) = (0.01, 5.0);
+
+fn sk_filter_default_open() -> f32 {
+    SK_FILTER_DEFAULT_OPEN_S
+}
+
+fn sk_filter_default_close() -> f32 {
+    SK_FILTER_DEFAULT_CLOSE_S
+}
+
+/// The SK mask's smoothing width to start with, and the most the menu offers.
+pub const SK_FILTER_DEFAULT_WIDTH: u8 = 1;
+pub const SK_FILTER_MAX_WIDTH: u8 = 16;
+
+fn sk_filter_default_width() -> u8 {
+    SK_FILTER_DEFAULT_WIDTH
 }
 
 impl RxState {
@@ -129,6 +316,19 @@ impl RxState {
             wfm_stereo: true,
             tone_sql: None,
             binaural: false,
+            hum_filter: false,
+            sk_filter: false,
+            sk_filter_tau_s: SK_FILTER_DEFAULT_TAU_S,
+            sk_filter_open_s: SK_FILTER_DEFAULT_OPEN_S,
+            sk_filter_close_s: SK_FILTER_DEFAULT_CLOSE_S,
+            sk_filter_width: SK_FILTER_DEFAULT_WIDTH,
+            sk_filter_after_nr: SK_FILTER_DEFAULT_AFTER_NR,
+            sk_filter_boost_db: SK_FILTER_DEFAULT_BOOST_DB,
+            fm_decrackle: true,
+            fm_deemph: true,
+            fm_decrackle_dip: FM_DECRACKLE_DEFAULT_DIP,
+            sam_sideband: SamSideband::Mrc,
+            sam_mrc_tau_s: SAM_MRC_DEFAULT_TAU_S,
         }
     }
 }
@@ -144,8 +344,13 @@ pub struct TxState {
     pub tune_drive: f32,
     /// 0.0..=1.0
     pub mic_gain: f32,
-    /// Parametric EQ on the mic/modulator audio (voice modes only).
-    pub eq: TxEqState,
+    /// The microphone processing chain — gate, EQ, de-esser, compressor,
+    /// limiter (voice modes only). See [`crate::TxVoiceState`].
+    pub voice: crate::TxVoiceState,
+    /// The TX Audio window's test phrase: what it is doing, and how long the
+    /// stored phrase is in seconds (`0.0` when there is none).
+    pub voice_test: crate::TxVoiceTest,
+    pub voice_test_len_s: f32,
     /// Whether the SWR guard is armed, and the ratio it trips at.
     ///
     /// Carried in the broadcast state rather than read from `config.toml` by
@@ -182,6 +387,18 @@ pub struct TxState {
     /// sends a wild figure gets a sane one back.
     #[serde(default)]
     pub cessb_db: f32,
+    /// TUNE sends the classic two-tone test signal — 700 Hz and 1900 Hz of
+    /// equal amplitude in the sideband the dial is on — instead of a steady
+    /// carrier (issue #525).
+    ///
+    /// The signal amplifier linearity is judged with: its envelope swings from
+    /// zero to full every beat, so every point on the amplifier's curve is
+    /// visited, and the intermodulation products land at known spacings either
+    /// side. It is also what PureSignal needs to learn from — a steady carrier
+    /// has one amplitude and so teaches it one point. Keyed and levelled
+    /// exactly as TUNE is; this only chooses the waveform.
+    #[serde(default)]
+    pub two_tone: bool,
 }
 
 /// The most controlled-envelope compression the control offers, in decibels.
@@ -225,81 +442,6 @@ pub const SWR_TUNE_LIMIT_SCALE: f32 = 2.0;
 /// it works out to, and two copies of this formula would drift.
 pub fn swr_tune_limit(limit: f32) -> f32 {
     (limit * SWR_TUNE_LIMIT_SCALE).min(SWR_LIMIT_MAX)
-}
-
-/// One band of [`TxEqState`]: corner/center frequency and gain, plus either Q
-/// (the mid peaking band, where higher is narrower) or shelf slope (the
-/// low/high shelf bands, the RBJ cookbook's `S`, `0.1..=1.0`; `1.0` is the
-/// steepest shelf that stays monotonic).
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct TxEqBand {
-    pub freq_hz: f32,
-    pub gain_db: f32,
-    pub q: f32,
-}
-
-/// Transmit parametric EQ on the microphone/modulator audio path. Voice
-/// modes only (SSB/AM/FM); digital and CW carry synthesized/keyed audio that
-/// never passes through it. Off by default and flat when turned on, so
-/// enabling it changes nothing on the air until a band is actually moved.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct TxEqState {
-    pub enabled: bool,
-    /// Low shelf: cuts/boosts rumble and handling noise.
-    pub low: TxEqBand,
-    /// Mid peak: presence/proximity shaping.
-    pub mid: TxEqBand,
-    /// High shelf: brightness/de-ess.
-    pub high: TxEqBand,
-}
-
-impl Default for TxEqState {
-    fn default() -> Self {
-        TxEqState {
-            enabled: false,
-            low: TxEqBand { freq_hz: 300.0, gain_db: 0.0, q: 0.7 },
-            mid: TxEqBand { freq_hz: 1500.0, gain_db: 0.0, q: 1.0 },
-            high: TxEqBand { freq_hz: 2800.0, gain_db: 0.0, q: 0.7 },
-        }
-    }
-}
-
-impl TxEqState {
-    /// UI range for every band's gain.
-    pub const GAIN_DB_RANGE: std::ops::RangeInclusive<f32> = -15.0..=15.0;
-    pub const LOW_FREQ_HZ_RANGE: std::ops::RangeInclusive<f32> = 100.0..=1000.0;
-    pub const MID_FREQ_HZ_RANGE: std::ops::RangeInclusive<f32> = 300.0..=3000.0;
-    pub const HIGH_FREQ_HZ_RANGE: std::ops::RangeInclusive<f32> = 1000.0..=4000.0;
-    /// Q range for the mid (peaking) band only.
-    pub const MID_Q_RANGE: std::ops::RangeInclusive<f32> = 0.3..=5.0;
-    /// Shelf-slope range for the low/high (shelving) bands.
-    pub const SHELF_SLOPE_RANGE: std::ops::RangeInclusive<f32> = 0.1..=1.0;
-
-    /// This state with every field forced into the range the UI offers.
-    ///
-    /// The controls cannot leave these ranges, but two other doors into this
-    /// type can: a `SetTxEq` from a WebSocket client, and the `session.json`
-    /// restored at startup, which is a file an operator may have edited. Both
-    /// go through here, so the coefficient maths in `sdroxide-dsp` only ever
-    /// sees corner frequencies inside the voice band and a Q it was designed
-    /// for.
-    pub fn clamped(self) -> Self {
-        let band = |b: TxEqBand,
-                    freq: std::ops::RangeInclusive<f32>,
-                    q: std::ops::RangeInclusive<f32>| {
-            TxEqBand {
-                freq_hz: b.freq_hz.clamp(*freq.start(), *freq.end()),
-                gain_db: b.gain_db.clamp(*Self::GAIN_DB_RANGE.start(), *Self::GAIN_DB_RANGE.end()),
-                q: b.q.clamp(*q.start(), *q.end()),
-            }
-        };
-        TxEqState {
-            enabled: self.enabled,
-            low: band(self.low, Self::LOW_FREQ_HZ_RANGE, Self::SHELF_SLOPE_RANGE),
-            mid: band(self.mid, Self::MID_FREQ_HZ_RANGE, Self::MID_Q_RANGE),
-            high: band(self.high, Self::HIGH_FREQ_HZ_RANGE, Self::SHELF_SLOPE_RANGE),
-        }
-    }
 }
 
 /// Decimation off — the receiver runs at the device's own rate.
@@ -581,6 +723,74 @@ pub struct RadioState {
     /// postcard numbers fields by position.
     #[serde(default)]
     pub hfdl: crate::HfdlSettings,
+    /// What the radio's built-in antenna tuner is doing.
+    ///
+    /// Meaningful only where [`crate::DeviceCaps::has_atu`]. Only ever read
+    /// from the radio: the tuner decides for itself when a tune has finished
+    /// and whether it worked, and sdroxide's part is the button that starts
+    /// one. Appended last: postcard numbers fields by position.
+    #[serde(default)]
+    pub atu: AtuState,
+    /// A recording being played back into the decoders, and where it is — or
+    /// `None` when the radio is live. Here rather than in an event of its own
+    /// because it changes what every other field means: while it is `Some`,
+    /// the dial is the one the recording was made on and nothing is being
+    /// received. Appended last: postcard numbers fields by position.
+    #[serde(default)]
+    pub playback: Option<crate::PlaybackStatus>,
+    /// The weather-satellite (NOAA APT / Meteor LRPT) decoder: whether it runs,
+    /// which signal and which channel. The picture is [`crate::WxsatStatus`],
+    /// sent separately. Appended last: postcard numbers fields by position.
+    #[serde(default)]
+    pub wxsat: crate::WxsatSettings,
+    /// The radiosonde decoder: whether it runs, which channel it listens on,
+    /// and whether it scans the window instead. Live status (level, sondes
+    /// heard) is [`crate::SondeStatus`], sent separately. Appended last:
+    /// postcard numbers fields by position.
+    #[serde(default)]
+    pub sonde: crate::SondeSettings,
+    /// Where decoded HFDL is fed besides the panel (Airframes, …). Kept in
+    /// `hfdl_outputs.json`. Appended last: postcard numbers fields by position.
+    #[serde(default)]
+    pub hfdl_outputs: crate::HfdlOutputs,
+    /// Whether the radio's onboard power amplifier is on, for the band the dial
+    /// is on — remembered per band. `None` on a radio with no such switch (only
+    /// the Hermes-Lite 2 has one). Appended last: postcard numbers fields by
+    /// position.
+    #[serde(default)]
+    pub pa_enable: Option<bool>,
+}
+
+/// Where a radio's built-in antenna tuner stands, as the radio reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum AtuStatus {
+    /// Nothing has been tried since the radio started, or it is not saying.
+    #[default]
+    Idle,
+    /// A tune is running: the radio is transmitting a carrier into the tuner.
+    Tuning,
+    /// The last tune found a match, and that network is in circuit.
+    Tuned,
+    /// The tuner is out of circuit — on request, or because it was never
+    /// asked to tune on this band.
+    Bypass,
+    /// The last tune found no match.
+    Failed,
+    /// The last tune was cut short before it finished.
+    Aborted,
+}
+
+/// A radio's built-in antenna tuner: what it is doing, and whether it is in
+/// circuit at all. See [`RadioState::atu`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AtuState {
+    pub status: AtuStatus,
+    /// Whether the tuner is in the transmit path. Off is a bypass.
+    pub enabled: bool,
+    /// Whether the radio recalled a stored match for this frequency rather
+    /// than tuning for it — the tuner's memories, kept and applied by the
+    /// radio itself.
+    pub using_memory: bool,
 }
 
 impl Default for RadioState {
@@ -631,6 +841,12 @@ impl Default for RadioState {
             // knows, and it says so in the first state it sends.
             hd_radio_unavailable: None,
             hfdl: crate::HfdlSettings::default(),
+            atu: AtuState::default(),
+            playback: None,
+            wxsat: crate::WxsatSettings::default(),
+            sonde: crate::SondeSettings::default(),
+            hfdl_outputs: crate::HfdlOutputs::default(),
+            pa_enable: None,
         }
     }
 }
@@ -713,5 +929,35 @@ mod zoom_lane_tests {
         // is the only thing that can resolve it, so let the client have it.
         assert_eq!(panadapter_fft_ceiling(2_000_000.0, 800_000.0, 2048), None);
         assert_eq!(panadapter_fft_ceiling(2_000_000.0, 500_000.0, 0), None);
+    }
+}
+
+#[cfg(test)]
+mod sk_filter_tests {
+    use super::{Mode, RxState};
+
+    /// The SK filter runs behind the NR engine to start with — for a fresh
+    /// receiver and for one stored before the switch existed, so an upgraded
+    /// station starts where the four presets were tuned.
+    #[test]
+    fn the_sk_filter_runs_after_nr_to_start_with() {
+        let fresh = RxState::with_mode(Mode::Usb);
+        assert!(fresh.sk_filter_after_nr);
+        let mut stored = serde_json::to_value(fresh).unwrap();
+        stored.as_object_mut().unwrap().remove("sk_filter_after_nr");
+        let read: RxState = serde_json::from_value(stored).unwrap();
+        assert!(read.sk_filter_after_nr, "a stored state without the field");
+    }
+
+    /// The SK boost starts at +5 dB, for a fresh receiver and for one stored
+    /// before the boost existed.
+    #[test]
+    fn the_sk_boost_starts_at_five_db() {
+        let fresh = RxState::with_mode(Mode::Usb);
+        assert_eq!(fresh.sk_filter_boost_db, 5.0);
+        let mut stored = serde_json::to_value(fresh).unwrap();
+        stored.as_object_mut().unwrap().remove("sk_filter_boost_db");
+        let read: RxState = serde_json::from_value(stored).unwrap();
+        assert_eq!(read.sk_filter_boost_db, 5.0, "a stored state without the field");
     }
 }

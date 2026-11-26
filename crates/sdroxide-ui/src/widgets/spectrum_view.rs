@@ -5,6 +5,7 @@
 //! tunes by dragging inside its own passband, and a shift+drag bandwidth
 //! measurement ruler.
 
+use crate::i18n::tr;
 use std::sync::Arc;
 
 use eframe::egui::{
@@ -126,6 +127,16 @@ pub struct WindowPan {
     /// the gap between them is a refusal the engine would answer sixty times a
     /// second.
     pub limits: (f64, f64),
+    /// Whether another receive range carries on where [`WindowPan::limits`]
+    /// ends, `(below, above)`: the two ranges meet, with no gap between them.
+    ///
+    /// An RX-888 at 64.8 Msps is one: HF runs to Nyquist at 32.4 MHz and VHF
+    /// starts there. The centre still stops at the end of its own range, but a
+    /// drag pressed against that end keeps turning the dial, and a dial taken
+    /// past the crossover is what makes the driver switch front ends. Where
+    /// the ranges leave a gap (the same receiver at 32.4 Msps, HF to 16.2 MHz
+    /// and VHF from 24 MHz), the end is a stop.
+    pub joins: (bool, bool),
     /// The widest window the view may be zoomed out to, `(centre, span)`, when
     /// that is wider than the I/Q the front end is streaming.
     ///
@@ -162,7 +173,34 @@ impl WindowPan {
             .find(|&&(lo, hi)| (lo..=hi).contains(&center_hz))
             .copied()
             .unwrap_or((f64::MIN, f64::MAX));
-        Self { movable: !caps.audio_mode && !caps.center_is_dial, limits, outer: None, known: true }
+        let ranges = &caps.freq_ranges_rx;
+        let joins = (
+            ranges.iter().any(|&(lo, hi)| lo < limits.0 && hi >= limits.0),
+            ranges.iter().any(|&(lo, hi)| hi > limits.1 && lo <= limits.1),
+        );
+        Self {
+            movable: !caps.audio_mode && !caps.center_is_dial,
+            limits,
+            joins,
+            outer: None,
+            known: true,
+        }
+    }
+
+    /// Whether a slide by `hand` that the picture could not follow is pressed
+    /// against an end of [`WindowPan::limits`] that another range continues —
+    /// see [`WindowPan::joins`]. The window's edge or the centre counts as at
+    /// the end within 5 % of the view: the converter stops its centre short of
+    /// Nyquist by half its output, so neither lands on the limit exactly.
+    fn runs_on(&self, hand: f64, view: &ViewState, dev_center: f64) -> bool {
+        let slack = view.span() * 0.05;
+        if hand > 0.0 {
+            self.joins.1 && view.view_hi_hz.max(dev_center) >= self.limits.1 - slack
+        } else if hand < 0.0 {
+            self.joins.0 && view.view_lo_hz.min(dev_center) <= self.limits.0 + slack
+        } else {
+            false
+        }
     }
 
     /// Add the full-band window the view may zoom out into — see
@@ -214,9 +252,22 @@ impl WindowPan {
 /// The view is inside the window when this is called — [`ViewState::clamp_to`]
 /// at the end of every frame guarantees it — so the overshoot is exactly the
 /// part of this pan the window could not absorb.
+///
+/// ⛔ Except in the one frame a zoom-out has asked for more than the window:
+/// the wheel runs before the centring and the clamp, so the view arrives here
+/// wider than the window and overhangs it on *both* sides. Reading only the
+/// low edge then reported half the excess as a pan the operator never made,
+/// the front end was retuned by it, the next frame centred it back, and the
+/// waterfall shook for as long as the wheel kept pushing past full span.
+/// A view at least as wide as the window cannot be panned within it, so the
+/// move is where its middle sits against the window's — zero for a view
+/// centred on the dial, however far past the window the zoom went.
 fn pan_view(view: &mut ViewState, dhz: f64, dev_center: f64, dev_span: f64) -> f64 {
     view.view_lo_hz += dhz;
     view.view_hi_hz += dhz;
+    if view.span() >= dev_span {
+        return (view.view_lo_hz + view.view_hi_hz) / 2.0 - dev_center;
+    }
     let (lo, hi) = (dev_center - dev_span / 2.0, dev_center + dev_span / 2.0);
     if view.view_lo_hz < lo {
         view.view_lo_hz - lo
@@ -284,9 +335,14 @@ fn follow_view_into_the_band(
         return;
     }
     let (v_lo, v_hi) = (view.view_lo_hz, view.view_hi_hz);
-    // Already looking at what is being received: the passband covers the view.
+    // Already looking at what is being received: the view overlaps the
+    // passband. Containment was too strict: RTTY centres the view on its tone
+    // pair 2210 Hz above the dial at the passband's own width, so on a 4 kHz
+    // audio window it poked out by 210 Hz with the dial off its edge. That read
+    // as a zoom elsewhere, asked for the view's centre, re-centred 2210 Hz
+    // higher, and the dial walked up the band a frame at a time (#576).
     let (dev_lo, dev_hi) = (dev_center - dev_span / 2.0, dev_center + dev_span / 2.0);
-    if v_lo >= dev_lo && v_hi <= dev_hi {
+    if v_lo < dev_hi && v_hi > dev_lo {
         return;
     }
     // Already asked: the dial is in the view and the engine is bringing the
@@ -317,6 +373,55 @@ fn pan_center(
     *dev_center = hz;
     state.center_hz = hz;
     cmds.push(Command::SetCenter(hz));
+}
+
+/// How far one frame of a slide really moved the picture: hand what the view
+/// could not absorb to the front end's centre ([`pan_center`]), pin the view
+/// into the window it is allowed now, and measure its middle against where it
+/// was before the slide (`mid_before`). The view is what the operator sees,
+/// so this counts exactly that.
+///
+/// At an end stop it is nothing — the view against the edge of the band or of
+/// the full-band lane it is zoomed out into, a centre that can go no further —
+/// and a dial turned by this stays put with the picture. Turned by the whole
+/// gesture instead, it walked through a picture standing still, against the
+/// drag: pulled right, the mark went left.
+///
+/// Except at the end of a range that another one continues
+/// ([`WindowPan::joins`]): there the dial takes the whole of `hand`, the
+/// gesture's own step, so a drag can carry it over the crossover and the
+/// driver switches front ends.
+// Why: HDZ 2026-11-10: "wenn der Kasten angeschlagen ist … dragen macht gar
+//      nichts mehr, nur noch klicken des Cursors".
+//      HDZ 2026-11-10: "wenn im Low-Bereich an die rechte Kante gefahren wird,
+//      schaltet der Treiber ja um, dann ist das Weiterschieben mit unserem
+//      Stopp-Patch behindert … die upper Schwelle bei Zoom-out musst du noch
+//      umschaltaware machen".
+#[allow(clippy::too_many_arguments)]
+fn picture_moved(
+    view: &mut ViewState,
+    mid_before: f64,
+    hand: f64,
+    over: f64,
+    dev_center: &mut f64,
+    dev_span: f64,
+    state: &mut RadioState,
+    pan: WindowPan,
+    cmds: &mut Vec<Command>,
+) -> f64 {
+    // A rig whose window follows its dial has no window to move here: the
+    // dial takes the whole gesture and the window follows the retune (#133).
+    if !pan.movable {
+        return hand;
+    }
+    pan_center(dev_center, state, over, pan, cmds);
+    let (c, s) = pan.view_bounds(*dev_center, dev_span);
+    view.clamp_to(c, s);
+    let moved = (view.view_lo_hz + view.view_hi_hz) / 2.0 - mid_before;
+    if moved.abs() < hand.abs() && pan.runs_on(hand, view, *dev_center) {
+        return hand;
+    }
+    moved
 }
 
 /// Slide the window so `vfo` sits in the middle of it, and report what the
@@ -401,6 +506,14 @@ pub struct WfTuning {
     /// Whether the waterfall is interpolated between bins and rows — see
     /// [`sdroxide_types::UiSettings::waterfall_smooth`].
     pub smooth: bool,
+    /// The SMOOTH chip: rows averaged lightly over their neighbours in
+    /// time and frequency before they are drawn — see
+    /// [`crate::view::ViewState::waterfall_average`].
+    pub average: bool,
+    /// WELCH's time constant, seconds — see [`crate::view::ViewState::welch_tc`].
+    pub welch_tc: f32,
+    /// The REASSIGN chip — see [`crate::view::ViewState::waterfall_reassign`].
+    pub reassign: bool,
     /// Rows a second the 3D spectrum flows away from the viewer, from the SPEC
     /// popup's **flow** row. Zero while the stream is stalled, which is what
     /// holds the surface still — the same rule that stops the waterfall
@@ -472,10 +585,14 @@ pub struct SpectrumSmooth {
     last_seq: Option<u32>,
     generation: u32,
     alpha: f32,
+    /// WELCH's table and the buffer a new frame is read into, kept between
+    /// frames so a frame allocates nothing.
+    daniell: Daniell,
+    input: Vec<f32>,
 }
 
 impl SpectrumSmooth {
-    fn update(&mut self, f: &SpectrumFrame, alpha: f32) {
+    fn update(&mut self, f: &SpectrumFrame, alpha: f32, welch: bool) {
         if (self.alpha - alpha).abs() > 1e-6 {
             self.alpha = alpha;
             self.generation = self.generation.wrapping_add(1);
@@ -490,17 +607,83 @@ impl SpectrumSmooth {
         // A window that has only moved keeps its average; see [`slide_bins`].
         let mapping_changed = rescaled || (moved && !slide_bins(&mut self.bins, self.center, f));
         self.center = f.center_hz;
+        // WELCH: each bin averaged with its neighbours (¼ ½ ¼) in linear
+        // power before it is folded in — the trace's counterpart of the
+        // waterfall's mean columns.
+        let mut input = std::mem::take(&mut self.input);
+        if welch {
+            self.daniell.run(&f.bins, f.db_ceil - f.db_floor, &mut input);
+        } else {
+            input.clear();
+            input.extend(f.bins.iter().map(|&b| b as f32));
+        }
         if mapping_changed || alpha >= 0.999 {
             self.span = f.span_hz;
-            self.bins = f.bins.iter().map(|&b| b as f32).collect();
+            // The old average becomes next frame's input buffer.
+            self.input = std::mem::replace(&mut self.bins, input);
             if mapping_changed {
                 self.generation = self.generation.wrapping_add(1);
             }
             return;
         }
-        for (s, &b) in self.bins.iter_mut().zip(&f.bins) {
-            *s += alpha * (b as f32 - *s);
+        for (s, &b) in self.bins.iter_mut().zip(&input) {
+            *s += alpha * (b - *s);
         }
+        self.input = input;
+    }
+}
+
+/// How much of each new row goes into WELCH's running average so that it
+/// averages over `tc` seconds at `rows_per_sec`.
+fn welch_row_weight(rows_per_sec: f32, tc: f32) -> f32 {
+    let rps = rows_per_sec.max(1.0);
+    1.0 - (-1.0 / (rps * tc.max(0.01))).exp()
+}
+
+/// A spectrum's bytes with each averaged with its two neighbours (¼ ½ ¼) in
+/// linear power, as byte-scale floats again. `range_db` is the span the 255
+/// steps cover. Averaging neighbouring bins of one periodogram is Daniell's
+/// smoothing; it takes the speckle off the trace the way averaging transforms
+/// over time (Welch) does.
+// Why: HDZ 2026-11-06: "kannst du auch in der Spektrumsdarstellung eine Art
+//      gewichtetes interpoliertes Dämpfungsverhalten reinbekommen, damit das
+//      nicht so grieselig aussieht".
+#[cfg(test)]
+fn daniell(bins: &[u8], range_db: f32) -> Vec<f32> {
+    let mut out = Vec::new();
+    Daniell::default().run(bins, range_db, &mut out);
+    out
+}
+
+/// [`daniell`] with its byte → power table kept across frames: built once
+/// per dB range rather than three `powf` per bin on every frame.
+#[derive(Default)]
+struct Daniell {
+    range_db: f32,
+    lin: Vec<f32>,
+}
+
+impl Daniell {
+    /// Smooth `bins` into `out`, reusing its allocation.
+    fn run(&mut self, bins: &[u8], range_db: f32, out: &mut Vec<f32>) {
+        out.clear();
+        let k = range_db / 255.0 / 10.0;
+        let n = bins.len();
+        if n == 0 || k.is_nan() || k <= 0.0 {
+            out.extend(bins.iter().map(|&b| b as f32));
+            return;
+        }
+        if self.lin.is_empty() || self.range_db != range_db {
+            self.range_db = range_db;
+            self.lin = (0..256).map(|b| 10f32.powf(b as f32 * k)).collect();
+        }
+        let lin = |b: u8| self.lin[b as usize];
+        out.extend((0..n).map(|i| {
+            let p = 0.25 * lin(bins[i.saturating_sub(1)])
+                + 0.5 * lin(bins[i])
+                + 0.25 * lin(bins[(i + 1).min(n - 1)]);
+            (p.log10() / k).clamp(0.0, 255.0)
+        }));
     }
 }
 
@@ -728,6 +911,11 @@ const NET_BOTTOM_MARGIN: f32 = 4.0;
 const NET_H_GAP: f32 = 6.0;
 const NET_LEADER: f32 = 14.0;
 const NET_MAX_LANES: usize = 5;
+/// Fraction of the waterfall height everything at the oldest edge may take
+/// together — band-plan strip, memory lanes and these lanes — before further
+/// lanes are dropped. The rest is the signal, and the skimmer's boxes at the
+/// other edge.
+const NET_MAX_FRAC: f32 = 0.6;
 
 /// A laid-out network-spot box (mirrors [`SpotBox`] but bottom-anchored).
 struct NetBox {
@@ -905,9 +1093,13 @@ fn draw_ism_box(p: &egui::Painter, b: &IsmBox, label: &IsmLabel, hovered: bool) 
     p.galley(pos2(b.rect.left() + ISM_PAD_X, b.rect.top() + ISM_PAD_Y), b.galley.clone(), border);
 }
 
-/// Kind tint, brightened on hover.
+/// How much of a TCI spot's text its hover label shows: one line that fits
+/// a narrow waterfall. The SPOTS list carries the rest.
+const TCI_TIP_CHARS: usize = 60;
+
+/// The spot's colour (its own, or its kind's tint), brightened on hover.
 fn net_spot_color(spot: &Spot, hovered: bool) -> Color32 {
-    let (r, g, b) = crate::theme::spot_color(spot.kind);
+    let (r, g, b) = crate::theme::spot_rgb(spot);
     if hovered { Color32::from_rgb(r, g, b) } else { Color32::from_rgba_unmultiplied(r, g, b, 225) }
 }
 
@@ -918,6 +1110,7 @@ fn layout_net_spots(
     rect: &Rect,
     wf_rect: &Rect,
     spots: &[Spot],
+    base: f32,
 ) -> Vec<NetBox> {
     let mut vis: Vec<(f32, usize)> = spots
         .iter()
@@ -928,6 +1121,13 @@ fn layout_net_spots(
     vis.sort_by(|a, b| a.0.total_cmp(&b.0));
 
     let box_h = NET_BOX_H * crate::theme::skimmer_font_scale();
+    // Lanes that fit above `base` within the fence; a low waterfall (a pane
+    // of a split view) keeps fewer rather than running into the spectrum.
+    let fit = ((wf_rect.height() * NET_MAX_FRAC - base - NET_BOTTOM_MARGIN)
+        / (box_h + NET_LANE_GAP))
+        .floor()
+        .max(0.0) as usize;
+    let max_lanes = fit.min(NET_MAX_LANES);
     let mut lane_right: Vec<f32> = Vec::new();
     let mut out = Vec::with_capacity(vis.len());
     for (xc, idx) in vis {
@@ -941,7 +1141,7 @@ fn layout_net_spots(
                 break;
             }
         }
-        if lane >= NET_MAX_LANES {
+        if lane >= max_lanes {
             continue;
         }
         if lane == lane_right.len() {
@@ -949,8 +1149,10 @@ fn layout_net_spots(
         }
         lane_right[lane] = foot_right;
         // Anchored at the *oldest* edge, opposite the skimmer boxes, so the two
-        // sets never collide — which end that is depends on the flip.
-        let lane_off = NET_BOTTOM_MARGIN + lane as f32 * (box_h + NET_LANE_GAP);
+        // sets never collide — which end that is depends on the flip. Stacked
+        // from `base`, the depth the band-plan strip and the memory marks
+        // already take at that edge.
+        let lane_off = base + NET_BOTTOM_MARGIN + lane as f32 * (box_h + NET_LANE_GAP);
         let top = if view.waterfall_flip {
             wf_rect.top() + lane_off
         } else {
@@ -1006,13 +1208,33 @@ fn draw_net_box(p: &egui::Painter, b: &NetBox, spot: &Spot, hovered: bool, alpha
 /// moves onto the spot, and a radio that tunes with its dial comes along
 /// exactly as it does for the readout (see the command's docs for why it no
 /// longer stays put).
-fn tune_to_net_spot(spot: &Spot, state: &RadioState, cmds: &mut Vec<Command>) {
+///
+/// Already in the spot's mode, the mode is not sent again: the engine sets a
+/// mode's default filter whenever a mode is set, and that threw away the
+/// operator's own width (#916, as #821 was for skimmer spots). CW lands on the
+/// operator's own pitch when there is one, as a skimmer spot does.
+fn tune_to_net_spot(
+    spot: &Spot,
+    state: &RadioState,
+    cursor_hz: Option<f32>,
+    cmds: &mut Vec<Command>,
+) {
+    let set_mode = |m: Mode, cmds: &mut Vec<Command>| {
+        if state.rx[0].mode != m {
+            cmds.push(Command::SetMode { rx: RxId::Main, mode: m });
+        }
+    };
     match spot.radio_mode() {
         Some(Mode::Cw) => {
-            let (lo, hi) = Mode::Cw.default_filter();
-            let pitch = ((lo + hi) * 0.5) as f64;
+            let pitch = cursor_hz
+                .filter(|_| state.rx[0].mode == Mode::Cw)
+                .map(f64::from)
+                .unwrap_or_else(|| {
+                    let (lo, hi) = Mode::Cw.default_filter();
+                    ((lo + hi) * 0.5) as f64
+                });
             cmds.push(Command::TuneInSpan { vfo: state.active_vfo, hz: spot.freq_hz - pitch });
-            cmds.push(Command::SetMode { rx: RxId::Main, mode: Mode::Cw });
+            set_mode(Mode::Cw, cmds);
         }
         Some(m) if m.holds_standard_tones() => {
             let af = m.standard_tone_offset_hz().unwrap_or_default();
@@ -1020,12 +1242,12 @@ fn tune_to_net_spot(spot: &Spot, state: &RadioState, cmds: &mut Vec<Command>) {
                 vfo: state.active_vfo,
                 hz: spot.freq_hz - f64::from(af),
             });
-            cmds.push(Command::SetMode { rx: RxId::Main, mode: m });
+            set_mode(m, cmds);
             cmds.push(Command::SetDigiAudioFreq(af));
         }
         Some(m) => {
             cmds.push(Command::TuneInSpan { vfo: state.active_vfo, hz: spot.freq_hz });
-            cmds.push(Command::SetMode { rx: RxId::Main, mode: m });
+            set_mode(m, cmds);
         }
         None => cmds.push(Command::TuneInSpan { vfo: state.active_vfo, hz: spot.freq_hz }),
     }
@@ -1044,6 +1266,123 @@ pub struct PeakHold {
     /// Bumped whenever `bins` change outside the seq progression (mapping
     /// change, clear) — part of the trace-cache key.
     generation: u32,
+}
+
+/// The S/N guide's colour, the green of the earlier correlation display.
+pub(crate) const SNR_GUIDE_COLOUR: Color32 = Color32::from_rgb(120, 255, 140);
+
+/// The S/N guide over the spectrum: from its base line (0 dB S/N, the noise
+/// floor) — the strip's bottom edge — up to a quarter of
+/// the strip's height at [`ViewState::snr_guide_top_db`]; below the floor it rests on
+/// the line. A cell nothing has reached breaks the line.
+// Why: HDZ 2026-11-07: "an der Position, wo vorher im Korr-Spektrum die Null
+//      war … Höhe vielleicht 1/4 vom Original".
+fn draw_snr_guide(
+    p: &egui::Painter,
+    view: &ViewState,
+    rect: &Rect,
+    g: Option<&crate::mean_spectrum::Guide>,
+) {
+    let font = egui::FontId::monospace(10.0);
+    let at = rect.left_top() + egui::vec2(6.0, 4.0);
+    let base = rect.bottom() - 1.0;
+    let full = rect.height() / 4.0;
+    let top_db = view
+        .snr_guide_top_db
+        .clamp(*crate::view::SNR_GUIDE_TOP_RANGE.start(), *crate::view::SNR_GUIDE_TOP_RANGE.end());
+    p.hline(rect.x_range(), base, Stroke::new(1.0, SNR_GUIDE_COLOUR.gamma_multiply(0.25)));
+    let Some(g) = g else {
+        p.text(at, egui::Align2::LEFT_TOP, "S/N: collecting", font, Color32::from_gray(170));
+        return;
+    };
+    let mut run: Vec<Pos2> = Vec::new();
+    // The frames behind what is on screen, fewest and most: a grid laid anew
+    // when the dial carried the panadapter along starts the cells that came
+    // into view from nothing, and the caption has to say so.
+    // Why: HDZ 2026-11-07: "die Info über wie viele Frames du gemittelt hast
+    //      beim Reset updaten, wenn der Cursor zum Neuaufbau zwingt".
+    let (mut fewest, mut most) = (u32::MAX, 0u32);
+    for (i, s) in g.snr_db.iter().enumerate() {
+        let hz = g.lo_hz + (i as f64 + 0.5) * g.cell_hz;
+        if s.is_finite() && hz >= view.view_lo_hz && hz <= view.view_hi_hz {
+            let n = g.count.get(i).copied().unwrap_or(0);
+            fewest = fewest.min(n);
+            most = most.max(n);
+        }
+        if !s.is_finite() || hz < view.view_lo_hz || hz > view.view_hi_hz {
+            if run.len() >= 2 {
+                p.add(Shape::line(std::mem::take(&mut run), Stroke::new(1.2, SNR_GUIDE_COLOUR)));
+            }
+            run.clear();
+            continue;
+        }
+        let h = (s / top_db).clamp(0.0, 1.0) * full;
+        run.push(pos2(view.freq_to_x(hz, rect), base - h));
+    }
+    if run.len() >= 2 {
+        p.add(Shape::line(run, Stroke::new(1.2, SNR_GUIDE_COLOUR)));
+    }
+    // The caption names the scale and the frames, nothing else.
+    // Why: HDZ 2026-11-08: "mach mal diese Anzeige für S/N kürzer im Text,
+    //      keinen Roman".
+    p.text(
+        at,
+        egui::Align2::LEFT_TOP,
+        format!(
+            "S/N 0–{top_db:.0} dB · {} frames",
+            if fewest < most { format!("{fewest}–{most}") } else { most.to_string() }
+        ),
+        font,
+        SNR_GUIDE_COLOUR,
+    );
+}
+
+/// The kurtosis line's colour: amber, apart from the S/N green.
+pub(crate) const SK_GUIDE_COLOUR: Color32 = Color32::from_rgb(255, 176, 0);
+
+/// The kurtosis line over the spectrum, on the S/N line's base and in its
+/// quarter of the strip, with a faint rule where the noise reads (1).
+fn draw_sk_guide(
+    p: &egui::Painter,
+    view: &ViewState,
+    rect: &Rect,
+    g: &crate::mean_spectrum::Guide,
+    under_snr: bool,
+) {
+    let base = rect.bottom() - 1.0;
+    let full = rect.height() / 4.0;
+    let top = view
+        .sk_guide_top_db
+        .clamp(*crate::view::SK_GUIDE_TOP_RANGE.start(), *crate::view::SK_GUIDE_TOP_RANGE.end());
+    let bottom = crate::view::SK_GUIDE_BASE_DB;
+    // In dB like the S/N line: 0 dB is the noise, a faint rule there.
+    let frac = |db: f32| ((db - bottom) / (top - bottom)).clamp(0.0, 1.0);
+    let one = base - frac(0.0) * full;
+    p.hline(rect.x_range(), one, Stroke::new(1.0, SK_GUIDE_COLOUR.gamma_multiply(0.3)));
+    let mut run: Vec<Pos2> = Vec::new();
+    for (i, k) in g.sk.iter().enumerate() {
+        let hz = g.lo_hz + (i as f64 + 0.5) * g.cell_hz;
+        if !k.is_finite() || hz < view.view_lo_hz || hz > view.view_hi_hz {
+            if run.len() >= 2 {
+                p.add(Shape::line(std::mem::take(&mut run), Stroke::new(1.2, SK_GUIDE_COLOUR)));
+            }
+            run.clear();
+            continue;
+        }
+        let h = frac(10.0 * k.max(1e-3).log10()) * full;
+        run.push(pos2(view.freq_to_x(hz, rect), base - h));
+    }
+    if run.len() >= 2 {
+        p.add(Shape::line(run, Stroke::new(1.2, SK_GUIDE_COLOUR)));
+    }
+    p.text(
+        // Its caption under the S/N one when that shows, else in its place.
+        rect.left_top() + egui::vec2(6.0, if under_snr { 16.0 } else { 4.0 }),
+        egui::Align2::LEFT_TOP,
+        format!("SK {bottom:.0}–{top:.0} dB · {:.0} s", view.sk_tau_s),
+        egui::FontId::monospace(10.0),
+        SK_GUIDE_COLOUR,
+    );
 }
 
 /// dB-scale u8 units per new spectrum frame (~3.5 dB/s at 30 fps over a
@@ -1266,7 +1605,7 @@ pub fn show_ext(
         painter.text(
             rect.center(),
             Align2::CENTER_CENTER,
-            "waiting for spectrum…",
+            tr!("specview-waiting-spectrum"),
             FontId::proportional(16.0),
             Color32::GRAY,
         );
@@ -1303,11 +1642,21 @@ pub fn show_ext(
     // window gets back exactly the split it was left with.
     let waterfall_only = crate::layout::tier(ui.ctx()).waterfall_only();
     let frac = if waterfall_only { 0.0 } else { view.effective_spectrum_fraction() };
-    let usable = rect.height() - scale_h();
-    let spec_h = if frac <= 0.0 { 0.0 } else { (usable * frac).max(40.0).min(usable.max(0.0)) };
+    // Every strip fits inside `rect` however low it is: a digital mode's panel
+    // can be dragged up until the panadapter has no height left, and on the way
+    // there the scale gives up its height last and the waterfall keeps a point
+    // of it while there is one (the GPU callback is handed `wf_rect`, and an
+    // empty or inverted one is not a viewport). From the height of the scale
+    // plus a point up this is the split it always was.
+    let total = rect.height().max(0.0);
+    let scale_hh = scale_h().min(total);
+    let usable = total - scale_hh;
+    let wf_keep = if frac < 1.0 { usable.min(1.0) } else { 0.0 };
+    let spec_h =
+        if frac <= 0.0 { 0.0 } else { (usable * frac).max(40.0).min(usable - wf_keep).max(0.0) };
     let spec_rect = Rect::from_min_size(rect.min, vec2(rect.width(), spec_h));
     let scale_rect =
-        Rect::from_min_size(pos2(rect.left(), spec_rect.bottom()), vec2(rect.width(), scale_h()));
+        Rect::from_min_size(pos2(rect.left(), spec_rect.bottom()), vec2(rect.width(), scale_hh));
     // What the marks that annotate the *current* spectrum are drawn across —
     // the passband wash, the filter edge grips, the tuning lines. The whole
     // strip for the flat trace, and only its front plane for the 3D surface:
@@ -1337,9 +1686,6 @@ pub fn show_ext(
     // Skimmer boxes are laid out up front so the click hit-test (below) and the
     // draw pass (bottom) agree on their rects. Boxes fit their text: callsign
     // only for FT8 (digital), callsign + message tail for the CW skimmer.
-    let spot_boxes = layout_spots(&painter, view, &rect, &lanes_rect, skimmer, click_sets_offset);
-    let net_boxes = layout_net_spots(&painter, view, &rect, &lanes_rect, net_spots);
-    let ism_boxes = layout_ism_labels(&painter, view, &rect, &lanes_rect, ism);
     // The memory marks, laid out here for the same reason: a click has to be
     // tested against them, and the pointer is dealt with long before the
     // waterfall is painted. The strip depth they stack inwards from is asked
@@ -1347,6 +1693,22 @@ pub fn show_ext(
     let mem_strip_h = crate::widgets::bandplan::height(view, &wf_rect, panel_below);
     let mem_boxes =
         crate::widgets::memories::layout(&painter, view, &wf_rect, mem, mem_strip_h, panel_below);
+    // The network spots stack from the oldest edge too, so they start past
+    // the band-plan strip and past whatever lanes the memory marks took:
+    // stacked from the bare edge they covered the band names and the marks.
+    // Why: HDZ 2026-11-05: "die Labels obstruieren die Frequenzbandinfo am
+    //      Boden des Fensters, die Labels sollten höher platziert werden" —
+    //      and the marks sharing a height with them "ist ja eh etwas fischig".
+    let net_base = mem_boxes.iter().fold(mem_strip_h, |depth, b| {
+        depth.max(if view.waterfall_flip {
+            b.rect.bottom() - wf_rect.top()
+        } else {
+            wf_rect.bottom() - b.rect.top()
+        })
+    });
+    let spot_boxes = layout_spots(&painter, view, &rect, &lanes_rect, skimmer, click_sets_offset);
+    let net_boxes = layout_net_spots(&painter, view, &rect, &lanes_rect, net_spots, net_base);
+    let ism_boxes = layout_ism_labels(&painter, view, &rect, &lanes_rect, ism);
 
     // --- interactions -----------------------------------------------------
     // Model: grabbing a filter edge (left button, spectrum strip) always
@@ -1729,13 +2091,16 @@ pub fn show_ext(
         // already turning the dial, because a window that moves takes the dial
         // with it whether anyone asked or not (issue #133).
         let dhz = -resp.drag_delta().x as f64 * view.span() / rect.width() as f64;
+        let mid = (view.view_lo_hz + view.view_hi_hz) / 2.0;
         let over = pan_view(view, dhz, zoom_center, zoom_span);
         if wheel.drag_tunes {
             // Ahead of the dial: the two move by the same amount, so a window
             // moved first leaves the dial exactly where it was inside it and
-            // the engine's own span guard has nothing to do.
-            pan_center(&mut dev_center, state, over, pan, cmds);
-            let hz = gesture_step(gesture_dial, state.active_freq_hz(), dhz).max(0.0);
+            // the engine's own span guard has nothing to do. The amount is what
+            // the picture did, not what the hand did: nothing at an end stop.
+            let moved =
+                picture_moved(view, mid, dhz, over, &mut dev_center, dev_span, state, pan, cmds);
+            let hz = gesture_step(gesture_dial, state.active_freq_hz(), moved).max(0.0);
             gesture_dial = Some(hz);
             match state.active_vfo {
                 Vfo::A => state.vfo_a_hz = hz, // optimistic echo
@@ -1759,15 +2124,36 @@ pub fn show_ext(
             // Zooming rides the smoothed points, which is what makes it ramp;
             // tuning counts whole notches instead, so it needs a bank kept
             // across frames. See `wheel_detents`.
-            let detents = if act == WheelAction::Tune {
+            let fine_wheel = wheel.side_wheel_fine && !shift;
+            let (detents, fine) = if act == WheelAction::Tune || fine_wheel {
                 let acc_id = ui.id().with("wheel-acc");
-                let mut acc = ui.data(|d| d.get_temp::<f32>(acc_id)).unwrap_or(0.0);
-                let n = super::wheel_detents(ui, shift, &mut acc);
-                ui.data_mut(|d| d.insert_temp(acc_id, acc));
-                if wheel.invert { -n } else { n }
+                let mut bank =
+                    ui.data(|d| d.get_temp::<super::WheelBank>(acc_id)).unwrap_or_default();
+                let n = super::wheel_steps(ui, shift, &mut bank);
+                ui.data_mut(|d| d.insert_temp(acc_id, bank));
+                let sign = if wheel.invert { -1.0 } else { 1.0 };
+                (
+                    if act == WheelAction::Tune { sign * n.main } else { 0.0 },
+                    if fine_wheel { sign * n.side } else { 0.0 },
+                )
             } else {
-                0.0
+                (0.0, 0.0)
             };
+            // The side wheel is the fine dial: a tenth of the step, on a grid
+            // ten times as fine, whatever the main wheel is doing. Nothing
+            // else on the panadapter reads sideways scrolling, so it costs no
+            // gesture anyone had.
+            let fine_step = wheel.tune_step_hz / 10.0;
+            if fine != 0.0 && fine_step > 0.0 && !view.tune_locked {
+                fling = None;
+                let hz = crate::input::step_on_grid(state.active_freq_hz(), fine as f64, fine_step)
+                    .max(0.0);
+                match state.active_vfo {
+                    Vfo::A => state.vfo_a_hz = hz, // optimistic echo
+                    Vfo::B => state.vfo_b_hz = hz,
+                }
+                cmds.push(Command::SetVfo { vfo: state.active_vfo, hz });
+            }
             if scroll.abs() > 0.1 || detents != 0.0 {
                 // Zooming or wheel-tuning is a fresh command to the dial; a coast
                 // still running would fight it.
@@ -1779,7 +2165,7 @@ pub fn show_ext(
                         let factor = 0.998f64.powf(scroll as f64 * 2.0 * rate);
                         zoom_about(view, pos.x, &rect, factor, dev_span);
                     }
-                    WheelAction::Tune if detents != 0.0 => {
+                    WheelAction::Tune if detents != 0.0 && !view.tune_locked => {
                         // Onto the step grid, not one step from wherever the
                         // dial was left: dragging the panadapter tunes
                         // continuously, and the fraction of a step it leaves
@@ -1859,12 +2245,16 @@ pub fn show_ext(
                     // Network spot: tune + set mode, and hand the spot back so the
                     // app can pre-fill a log entry (and optionally look it up).
                     let spot = &net_spots[nb.idx];
-                    tune_to_net_spot(spot, state, cmds);
+                    tune_to_net_spot(spot, state, cursor_hz, cmds);
                     *clicked_spot = Some(spot.clone());
                 } else if let Some(sb) = spot_boxes.iter().find(|b| b.rect.contains(pos)) {
                     let spot = &skimmer[sb.idx];
                     let spot_hz = spot.freq_hz;
-                    if click_sets_offset {
+                    if state.rx[0].mode == Mode::Adsb {
+                        // An aircraft's label on its carrier trace: a label and
+                        // nothing else. Tuning onto it would move the decoder's
+                        // window off 1090 MHz and lose every other aircraft.
+                    } else if click_sets_offset {
                         // FT8 station box. Moving our transmit onto the station
                         // is what Auto TX FRQ exists to avoid — they transmit in
                         // the period opposite ours, so their frequency says
@@ -1889,7 +2279,13 @@ pub fn show_ext(
                                     vfo: state.active_vfo,
                                     hz: spot_hz - pitch,
                                 });
-                                cmds.push(Command::SetMode { rx: RxId::Main, mode: Mode::Cw });
+                                // Only when it is a change: the engine sets a
+                                // mode's default filter whenever a mode is set,
+                                // so re-sending CW threw away the operator's
+                                // own width (#821).
+                                if state.rx[0].mode != Mode::Cw {
+                                    cmds.push(Command::SetMode { rx: RxId::Main, mode: Mode::Cw });
+                                }
                             }
                             SkimmerKind::Psk | SkimmerKind::Rtty => {
                                 // Put the signal at the mode's own audio offset
@@ -1912,7 +2308,10 @@ pub fn show_ext(
                                     vfo: state.active_vfo,
                                     hz: spot_hz - af,
                                 });
-                                cmds.push(Command::SetMode { rx: RxId::Main, mode: m });
+                                // See the CW arm: re-sending the mode resets the filter.
+                                if state.rx[0].mode != m {
+                                    cmds.push(Command::SetMode { rx: RxId::Main, mode: m });
+                                }
                                 cmds.push(Command::SetDigiAudioFreq(af as f32));
                             }
                         }
@@ -1981,9 +2380,23 @@ pub fn show_ext(
                 // Grab-the-content sense, matching the left-drag: the view slides
                 // with the dial so the VFO marker keeps its place on screen, and
                 // the window follows once the view has run out of room.
+                let mid = (view.view_lo_hz + view.view_hi_hz) / 2.0;
                 let over = pan_view(view, -dhz, zoom_center, zoom_span);
-                pan_center(&mut dev_center, state, over, pan, cmds);
-                let hz = gesture_step(gesture_dial, state.active_freq_hz(), -dhz).max(0.0);
+                let moved = picture_moved(
+                    view,
+                    mid,
+                    -dhz,
+                    over,
+                    &mut dev_center,
+                    dev_span,
+                    state,
+                    pan,
+                    cmds,
+                );
+                if moved == 0.0 {
+                    fling = None; // the picture has run into an end stop
+                }
+                let hz = gesture_step(gesture_dial, state.active_freq_hz(), moved).max(0.0);
                 gesture_dial = Some(hz);
                 match state.active_vfo {
                     Vfo::A => state.vfo_a_hz = hz,
@@ -2135,7 +2548,7 @@ pub fn show_ext(
         // before either display is drawn: the 3D surface remembers these same
         // bins, so the reaction setting steadies it exactly as it steadies the
         // flat trace.
-        smooth.update(f, wf.spectrum_alpha);
+        smooth.update(f, wf.spectrum_alpha, wf.average);
         if view.spectrum_3d {
             // Time has the depth axis instead of being thrown away. The flat
             // grid and the peak hold are both statements about a single line
@@ -2178,6 +2591,22 @@ pub fn show_ext(
                 compute_trace(view, f, Some(&smooth.bins), &spec_rect, wf.row_scale)
             });
             painter.add(Shape::line(pts, Stroke::new(1.0, Color32::from_rgb(120, 220, 255))));
+            // S/N and SK each on their own chip, from the one mean.
+            // Why: HDZ 2026-11-08: "kann ich das SK-Spektrum alleine haben
+            //      ohne S/N, weil du hast die verbunden?"
+            if view.snr_guide || view.sk_guide {
+                let g = ui.ctx().data(|d| {
+                    d.get_temp::<Arc<crate::mean_spectrum::Guide>>(crate::mean_spectrum::guide_id())
+                });
+                if view.snr_guide {
+                    draw_snr_guide(&painter, view, &spec_rect, g.as_deref());
+                }
+                if view.sk_guide
+                    && let Some(g) = g.as_deref()
+                {
+                    draw_sk_guide(&painter, view, &spec_rect, g, view.snr_guide);
+                }
+            }
         }
     }
     draw_scale(&painter, view, &scale_rect);
@@ -2220,6 +2649,21 @@ pub fn show_ext(
             rows_to_write: wf.rows_to_write,
             flip: view.waterfall_flip,
             smooth: wf.smooth,
+            average: wf.average || wf.reassign,
+            // A fifth of a second whatever the scroll rate: the time Welch
+            // averages over, not a number of rows. REASSIGN with the rail at
+            // zero takes each row as it comes.
+            avg_new: if wf.reassign && wf.welch_tc <= 0.0 {
+                1.0
+            } else {
+                welch_row_weight(wf.rows_per_sec, wf.welch_tc)
+            },
+            // WELCH's neighbours, or REASSIGN's lines as computed.
+            kernel: if wf.reassign {
+                crate::waterfall_gpu::REASSIGN_KERNEL.to_vec()
+            } else {
+                crate::waterfall_gpu::WELCH_KERNEL.to_vec()
+            },
             wf_id: wf.wf_id,
             tex_w: wf.tex_w,
         },
@@ -2378,7 +2822,7 @@ pub fn show_ext(
             (
                 sdroxide_types::FOX_ZONE_MAX_HZ as f64,
                 sdroxide_types::HOUND_ZONE_MAX_HZ as f64,
-                "HOUNDS",
+                &tr!("specview-hounds"),
                 crate::theme::scope().accent,
                 mine(sdroxide_types::DxpedMode::Hound),
             ),
@@ -2497,7 +2941,7 @@ pub fn show_ext(
                 view.freq_to_x(state.rx_freq_hz(), &rect),
                 top_y + row * 16.0,
                 rit_col,
-                &format!("RIT {:+} Hz", state.rit.hz),
+                &tr!("specview-rit-hz", hz = format!("{:+}", state.rit.hz)),
             );
             row += 1.0;
         }
@@ -2522,7 +2966,7 @@ pub fn show_ext(
                 view.freq_to_x(tx, &rect),
                 top_y + row * 16.0,
                 xit_col,
-                &format!("XIT {:+} Hz", state.xit.hz),
+                &tr!("specview-xit-hz", hz = format!("{:+}", state.xit.hz)),
             );
             row += 1.0;
         }
@@ -2603,6 +3047,7 @@ pub fn show_ext(
 
     // Network spot boxes (bottom-anchored lanes) — DX cluster / POTA / SOTA /
     // PSK. A vertical tick over the signal, a leader up/down to the box.
+    let mut net_tip: Option<(Pos2, String, Color32)> = None;
     for b in &net_boxes {
         let spot = &net_spots[b.idx];
         let a = net_alpha.get(b.idx).copied().unwrap_or(1.0).clamp(0.0, 1.0);
@@ -2628,6 +3073,19 @@ pub fn show_ext(
         );
         painter.circle_filled(pos2(b.sig_x, cy), 1.8, fade(border, a));
         draw_net_box(&painter, b, spot, hovered, a);
+        // A TCI spot's text — a logger's "new DXCC", a bridge's cluster
+        // comment — has no room in the box, and the box is all a TCI spot has
+        // on the waterfall; so the pointer on it shows the text beside it.
+        if hovered && spot.kind == sdroxide_types::SpotKind::Tci && !spot.comment.is_empty() {
+            let line_h = 11.0 * crate::theme::panadapter_font_scale() + 6.0;
+            let y = if view.waterfall_flip { b.rect.bottom() + 2.0 } else { b.rect.top() - line_h };
+            let text: String = spot.comment.chars().take(TCI_TIP_CHARS).collect();
+            net_tip = Some((pos2(b.rect.left(), y), text, border));
+        }
+    }
+    // After every box, so no later box is painted over it.
+    if let Some((at, text, col)) = net_tip {
+        label_box(&painter, at, &text, col, rect);
     }
 
     // ISM device labels. No fade: a device that has stopped transmitting is
@@ -2764,6 +3222,40 @@ pub fn show_ext(
             painter.vline(p.x, wf_rect.y_range(), Stroke::new(1.0, line));
             let text = click_tune_label(view, state, &rect, p.x, cursor);
             label_box(&painter, pos2(p.x + 8.0, p.y - 9.0), &text, Color32::WHITE, rect);
+            // With the S/N guide on, its value under the pointer, from the
+            // guide's memory, in a second box under the frequency.
+            // Why: HDZ 2026-11-07: "am Cursor bei eingeschaltetem S/N eine
+            //      Zusatzinfo … dein S/N-Wert aus dem Speicher, unter der
+            //      Frequenz".
+            if view.snr_guide || view.sk_guide {
+                let g = ui.ctx().data(|d| {
+                    d.get_temp::<Arc<crate::mean_spectrum::Guide>>(crate::mean_spectrum::guide_id())
+                });
+                let hz = view.x_to_freq(p.x, &rect);
+                let step = 11.0 * crate::theme::panadapter_font_scale() + 6.0;
+                let mut below = p.y - 9.0 + step;
+                if view.snr_guide
+                    && let Some(snr) = g.as_deref().and_then(|g| g.snr_at(hz))
+                {
+                    let text = format!("S/N {snr:.1} dB");
+                    label_box(&painter, pos2(p.x + 8.0, below), &text, SNR_GUIDE_COLOUR, rect);
+                    below += step;
+                }
+                // The SK on a line of its own, in the SK line's amber.
+                // Why: HDZ 2026-11-08: "weil die SK-Kurve orange ist, sollte
+                //      der Wert da unter S/N in Orange stehen".
+                if view.sk_guide
+                    && let Some(k) = g.as_deref().and_then(|g| g.sk_at(hz))
+                {
+                    label_box(
+                        &painter,
+                        pos2(p.x + 8.0, below),
+                        &format!("SK {:.1} dB", 10.0 * k.max(1e-3).log10()),
+                        SK_GUIDE_COLOUR,
+                        rect,
+                    );
+                }
+            }
         }
     }
 
@@ -2935,7 +3427,7 @@ fn zoom_about(view: &mut ViewState, x: f32, rect: &Rect, factor: f64, dev_span: 
 
 /// A frequency in Hz as `xx.xxxxx MHz`.
 fn fmt_mhz(hz: f64) -> String {
-    format!("{:.5} MHz", hz / 1e6)
+    format!("{e6:.5} MHz", e6 = hz / 1e6)
 }
 
 /// Draw `text` in a small box centred on `cx`, top at `y`, clamped to `rect`,
@@ -2956,8 +3448,10 @@ fn faded_label(
     );
     let pad = vec2(4.0, 2.0);
     let size = galley.size() + pad * 2.0;
-    let bx = (cx - size.x * 0.5).clamp(rect.left(), rect.right() - size.x);
-    let by = y.clamp(rect.top(), rect.bottom() - size.y);
+    let bx = (cx - size.x * 0.5).min(rect.right() - size.x).max(rect.left());
+    // Not `clamp`: on a strip lower than the box the bounds cross (see
+    // `label_box`).
+    let by = y.min(rect.bottom() - size.y).max(rect.top());
     p.rect_filled(
         Rect::from_min_size(pos2(bx, by), size),
         2.0,
@@ -2972,11 +3466,11 @@ fn format_bandwidth(hz: f64) -> String {
         // The ruler also runs over the full-band strip, where a span of several
         // megahertz is the ordinary case and four digits of kilohertz is not a
         // number anyone reads.
-        format!("{:.3} MHz", hz / 1e6)
+        format!("{e6:.3} MHz", e6 = hz / 1e6)
     } else if hz >= 10_000.0 {
-        format!("{:.1} kHz", hz / 1000.0)
+        format!("{hz:.1} kHz", hz = hz / 1000.0)
     } else if hz >= 1_000.0 {
-        format!("{:.2} kHz", hz / 1000.0)
+        format!("{hz:.2} kHz", hz = hz / 1000.0)
     } else {
         format!("{:.0} Hz", hz)
     }
@@ -3039,7 +3533,10 @@ pub(crate) fn label_box(p: &egui::Painter, top_left: Pos2, text: &str, fg: Color
     let pad = vec2(4.0, 2.0);
     let size = galley.size() + pad * 2.0;
     let x = (top_left.x).min(bounds.right() - size.x).max(bounds.left());
-    let y = (top_left.y).clamp(bounds.top(), bounds.bottom() - size.y);
+    // `min` then `max`, as for x, not `clamp`: a panadapter lower than the
+    // box (the curtain on its way up passes through every height) made the
+    // bounds cross, and `f32::clamp` panics on that.
+    let y = (top_left.y).min(bounds.bottom() - size.y).max(bounds.top());
     let bg = Rect::from_min_size(pos2(x, y), size);
     p.rect_filled(bg, 2.0, Color32::from_rgba_unmultiplied(0, 0, 0, 180));
     p.galley(pos2(x + pad.x, y + pad.y), galley, fg);
@@ -3062,7 +3559,7 @@ fn click_tune_label(
         // The label is the frequency of the *signal*, which in CW is a pitch
         // above the dial the click will actually set.
         let tuned = (hz / CLICK_TUNE_STEP).round() * CLICK_TUNE_STEP;
-        format!("{:.5} MHz", tuned / 1e6)
+        format!("{e6:.5} MHz", e6 = tuned / 1e6)
     }
 }
 
@@ -3281,6 +3778,26 @@ mod centring_tests {
         assert!((over - 20_000.0).abs() < 0.5, "the front end was asked for {over} Hz, not 20 kHz");
     }
 
+    /// Zooming out past the whole window is not a pan. The wheel runs before
+    /// the centring, so for one frame the view is wider than the window on
+    /// both sides; reading that as an overshoot retuned the front end by half
+    /// the excess, the next frame centred it back, and the waterfall shook for
+    /// as long as the wheel pushed past full span (Kevin, 2.5 Msps Pluto).
+    #[test]
+    fn zooming_out_past_the_window_does_not_retune() {
+        const DEV: f64 = 1_000_000.0;
+        let rect = Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(1000.0, 200.0));
+        for x in [100.0f32, 500.0, 900.0] {
+            let mut v = view_spanning(0.0, DEV);
+            zoom_about(&mut v, x, &rect, 1.05, DEV);
+            assert!(v.span() > DEV, "the zoom did not overshoot the window");
+            let over = center_on_dial(&mut v, DEV / 2.0, DEV / 2.0, DEV, 1000.0);
+            assert_eq!(over, 0.0, "a zoom-out at x={x} asked the front end to move {over} Hz");
+            v.clamp_to(DEV / 2.0, DEV);
+            assert_eq!((v.view_lo_hz, v.view_hi_hz), (0.0, DEV));
+        }
+    }
+
     /// A slide narrower than one column of the picture is not worth a retune:
     /// the view still takes it — so the remainders add up rather than being
     /// thrown away — but the front end is left alone until they come to a
@@ -3351,6 +3868,64 @@ mod axis_tests {
 
 #[cfg(test)]
 mod tests {
+
+    fn cw_spot() -> Spot {
+        Spot {
+            id: 1,
+            kind: sdroxide_types::SpotKind::DxCluster,
+            freq_hz: 14_025_000.0,
+            call: "DL1ABC".into(),
+            spotter: String::new(),
+            mode: "CW".into(),
+            comment: String::new(),
+            reference: None,
+            grid: None,
+            loc: None,
+            when_utc: 0,
+            snr_db: None,
+            color: None,
+        }
+    }
+
+    /// Clicking a cluster spot while already in CW keeps the operator's
+    /// filter and pitch: re-sending the mode would reset the width (#916).
+    #[test]
+    fn a_cluster_spot_in_the_same_mode_keeps_the_filter() {
+        let mut state = RadioState::default();
+        state.rx[0].mode = Mode::Cw;
+        let mut cmds = Vec::new();
+        tune_to_net_spot(&cw_spot(), &state, Some(700.0), &mut cmds);
+        assert!(!cmds.iter().any(|c| matches!(c, Command::SetMode { .. })), "{cmds:?}");
+        assert!(
+            cmds.iter().any(
+                |c| matches!(c, Command::TuneInSpan { hz, .. } if (*hz - 14_024_300.0).abs() < 0.5)
+            ),
+            "{cmds:?}"
+        );
+
+        // From another mode it still switches to CW.
+        state.rx[0].mode = Mode::Usb;
+        let mut cmds = Vec::new();
+        tune_to_net_spot(&cw_spot(), &state, None, &mut cmds);
+        assert!(
+            cmds.iter().any(|c| matches!(c, Command::SetMode { mode: Mode::Cw, .. })),
+            "{cmds:?}"
+        );
+    }
+
+    /// WELCH's trace smoothing leaves an even spectrum as it is and takes
+    /// most of the zigzag out of a speckled one.
+    #[test]
+    fn daniell_calms_a_speckled_trace_and_keeps_an_even_one() {
+        let even = daniell(&[120u8; 32], 100.0);
+        assert!(even.iter().all(|v| (v - 120.0).abs() < 0.5), "{even:?}");
+        let zig: Vec<u8> = (0..32).map(|i| if i % 2 == 0 { 100 } else { 130 }).collect();
+        let out = daniell(&zig, 100.0);
+        let spread = |v: &[f32]| {
+            v.iter().copied().fold(f32::MIN, f32::max) - v.iter().copied().fold(f32::MAX, f32::min)
+        };
+        assert!(spread(&out[2..30]) < 15.0, "{out:?}");
+    }
     use super::*;
 
     /// A frame of `bins` bins over 800 Hz centred on `center`: one bin per
@@ -3408,7 +3983,7 @@ mod tests {
         for seq in 0..40u32 {
             let mut f = frame_at(1000.0, vec![100; 8]);
             f.seq = seq;
-            smooth.update(&f, 0.2);
+            smooth.update(&f, 0.2, false);
         }
         // Now move the window one bin per frame while bin 4 of each frame is
         // wildly off. Smoothed, its excursion has to stay small.
@@ -3418,7 +3993,7 @@ mod tests {
             bins[4] = 250;
             let mut f = frame_at(1000.0 + 100.0 * i as f64, bins);
             f.seq = seq;
-            smooth.update(&f, 0.2);
+            smooth.update(&f, 0.2, false);
             worst = worst.max(smooth.bins[4]);
         }
         assert!(worst < 160.0, "the average was restarted mid-drag: bin reached {worst}");
@@ -3845,6 +4420,148 @@ mod tests {
         assert_eq!(cmds, vec![Command::SetCenter(14_100_000.0)]);
     }
 
+    /// Proves: the dial turns by what the picture did. Free in the middle,
+    /// both move together; at the end of the receive range, where the centre
+    /// can go no further, both stop; zoomed out into a full-band lane, at its
+    /// edge, both stand still — no mark walking against the drag.
+    #[test]
+    fn a_slide_turns_the_dial_only_as_far_as_the_picture_moves() {
+        let span = 2_000_000.0;
+        // Free: 25 kHz in, 25 kHz moved.
+        let pan = movable();
+        let mut dev_center = 14_150_000.0;
+        let mut st = RadioState { center_hz: dev_center, sample_rate: span, ..state() };
+        let mut view = ViewState { view_lo_hz: 14_000_000.0, view_hi_hz: 14_100_000.0, ..def() };
+        let mut cmds = Vec::new();
+        let (zc, zs) = pan.view_bounds(dev_center, span);
+        let mid = (view.view_lo_hz + view.view_hi_hz) / 2.0;
+        let over = pan_view(&mut view, 25_000.0, zc, zs);
+        let moved = picture_moved(
+            &mut view,
+            mid,
+            25_000.0,
+            over,
+            &mut dev_center,
+            span,
+            &mut st,
+            pan,
+            &mut cmds,
+        );
+        assert!((moved - 25_000.0).abs() < 1e-6, "free slide moved {moved}");
+
+        // End of the receive range: the centre at its limit (the limit is on
+        // the centre, see `WindowPan::limits`), the view against the window's
+        // top edge.
+        let caps = sdroxide_types::DeviceCaps {
+            freq_ranges_rx: vec![(0.0, 32_400_000.0)],
+            ..Default::default()
+        };
+        let pan = WindowPan::of(Some(&caps), 32_400_000.0);
+        let mut dev_center = 32_400_000.0;
+        let mut st = RadioState { center_hz: dev_center, sample_rate: span, ..state() };
+        let mut view = ViewState { view_lo_hz: 33_300_000.0, view_hi_hz: 33_400_000.0, ..def() };
+        let mut cmds = Vec::new();
+        let (zc, zs) = pan.view_bounds(dev_center, span);
+        let mid = (view.view_lo_hz + view.view_hi_hz) / 2.0;
+        let over = pan_view(&mut view, 50_000.0, zc, zs);
+        let moved = picture_moved(
+            &mut view,
+            mid,
+            50_000.0,
+            over,
+            &mut dev_center,
+            span,
+            &mut st,
+            pan,
+            &mut cmds,
+        );
+        assert_eq!(moved, 0.0, "a slide pressed against the end moved the picture");
+
+        // Zoomed out into a 0–30 MHz lane, the view the whole lane: no room.
+        let pan = WindowPan { outer: Some((15_000_000.0, 30_000_000.0)), ..movable() };
+        let mut dev_center = 4_940_000.0;
+        let mut st = RadioState { center_hz: dev_center, sample_rate: 12_000.0, ..state() };
+        let mut view = ViewState { view_lo_hz: 0.0, view_hi_hz: 30_000_000.0, ..def() };
+        let mut cmds = Vec::new();
+        let (zc, zs) = pan.view_bounds(dev_center, 12_000.0);
+        let mid = (view.view_lo_hz + view.view_hi_hz) / 2.0;
+        let over = pan_view(&mut view, -40_000.0, zc, zs);
+        let moved = picture_moved(
+            &mut view,
+            mid,
+            -40_000.0,
+            over,
+            &mut dev_center,
+            12_000.0,
+            &mut st,
+            pan,
+            &mut cmds,
+        );
+        assert!(moved.abs() < 1e-6, "the full-band view moved {moved} at its edge");
+    }
+
+    /// Proves: where another range carries on, the end of the own range is a
+    /// crossover, not a stop. An RX-888 at 64.8 Msps, HF up to 32.4 MHz and VHF
+    /// from there: a drag pressed against the top of HF keeps turning the dial
+    /// by the whole hand, so it reaches the crossover and the driver switches;
+    /// back down from VHF the same. The same receiver at 32.4 Msps leaves a gap
+    /// between 16.2 and 24 MHz, and there the end is still a stop.
+    #[test]
+    fn a_slide_at_a_crossover_carries_the_dial_into_the_next_range() {
+        let span = 2_000_000.0;
+        let joined = sdroxide_types::DeviceCaps {
+            freq_ranges_rx: vec![(0.0, 32_400_000.0), (32_400_000.0, 1_766_000_000.0)],
+            ..Default::default()
+        };
+        let slide = |caps: &sdroxide_types::DeviceCaps,
+                     outer: Option<(f64, f64)>,
+                     centre: f64,
+                     view: (f64, f64),
+                     hand: f64| {
+            let pan = WindowPan::of(Some(caps), centre).with_outer(outer, span);
+            let mut dev_center = centre;
+            let mut st = RadioState { center_hz: centre, sample_rate: span, ..state() };
+            let mut view = ViewState { view_lo_hz: view.0, view_hi_hz: view.1, ..def() };
+            let mut cmds = Vec::new();
+            let (zc, zs) = pan.view_bounds(dev_center, span);
+            let mid = (view.view_lo_hz + view.view_hi_hz) / 2.0;
+            let over = pan_view(&mut view, hand, zc, zs);
+            picture_moved(
+                &mut view,
+                mid,
+                hand,
+                over,
+                &mut dev_center,
+                span,
+                &mut st,
+                pan,
+                &mut cmds,
+            )
+        };
+        // Zoomed out into the 0-32.4 MHz strip, the view the whole strip.
+        let lane = Some((16_200_000.0, 32_400_000.0));
+        let up = slide(&joined, lane, 16_200_000.0, (0.0, 32_400_000.0), 200_000.0);
+        assert_eq!(up, 200_000.0, "zoomed out at the top of HF the dial must keep going up");
+        // Zoomed in, the centre at the top of HF, the view at the window's top.
+        let up = slide(&joined, None, 32_400_000.0, (33_300_000.0, 33_400_000.0), 50_000.0);
+        assert_eq!(up, 50_000.0, "at the top of HF the dial must keep going up");
+        // Bottom of VHF, the centre held at the start of its range.
+        let down = slide(&joined, None, 32_400_000.0, (31_400_000.0, 31_500_000.0), -50_000.0);
+        assert_eq!(down, -50_000.0, "at the bottom of VHF the dial must keep going down");
+        // Away from the crossover a stop is still a stop: the bottom of HF,
+        // the centre at 0 Hz and the view at the window's low edge.
+        let floor = slide(&joined, None, 0.0, (-1_000_000.0, -900_000.0), -50_000.0);
+        assert_eq!(floor, 0.0, "below 0 Hz there is nothing to switch to");
+
+        let gap = sdroxide_types::DeviceCaps {
+            freq_ranges_rx: vec![(0.0, 16_200_000.0), (24_000_000.0, 1_766_000_000.0)],
+            ..Default::default()
+        };
+        assert_eq!(WindowPan::of(Some(&gap), 15_000_000.0).joins, (false, false));
+        let stuck = slide(&gap, None, 16_200_000.0, (17_100_000.0, 17_200_000.0), 50_000.0);
+        assert_eq!(stuck, 0.0, "a gap between the ranges is a stop");
+    }
+
     fn def() -> ViewState {
         ViewState::default()
     }
@@ -4021,6 +4738,27 @@ mod tests {
         assert_eq!(caught_up.view_bounds(DEV_C, DEV_SPAN), vhf);
     }
 
+    /// Issue #576: an audio-mode rig with a scope lane, in RTTY. The view sits
+    /// on the tone pair, at the 4 kHz audio window's width, so it pokes out of
+    /// that window with the dial just off its low edge. Asking for the view's
+    /// centre there moved the dial 2210 Hz, which moved the view 2210 Hz, and
+    /// the radio scanned up the band.
+    #[test]
+    fn an_rtty_view_on_the_tone_pair_is_not_a_tuning_request() {
+        const DIAL: f64 = 14_080_000.0;
+        const DEV_SPAN: f64 = 4_000.0;
+        let pan = WindowPan::default().with_outer(Some((DIAL, 100_000.0)), DEV_SPAN);
+        let state = RadioState { vfo_a_hz: DIAL, active_vfo: Vfo::A, ..RadioState::default() };
+        let view = ViewState {
+            view_lo_hz: DIAL + 210.0,
+            view_hi_hz: DIAL + 4_210.0,
+            ..Default::default()
+        };
+        let mut cmds = Vec::new();
+        follow_view_into_the_band(&view, &state, DIAL + 2_000.0, DEV_SPAN, pan, &mut cmds);
+        assert!(cmds.is_empty(), "the dial walked: {cmds:?}");
+    }
+
     /// Still zoomed out: panning about the band view must not retune anything.
     #[test]
     fn panning_while_zoomed_out_never_retunes() {
@@ -4081,5 +4819,19 @@ mod tests {
     fn no_outer_window_before_the_passband_is_known() {
         let pan = WindowPan::default().with_outer(Some((1e6, 30e6)), 0.0);
         assert_eq!(pan.outer, None);
+    }
+    /// A readout box on a panadapter lower than the box itself is drawn at
+    /// the top rather than panicking: the curtain passes the strip through
+    /// every height on its way up.
+    #[test]
+    fn a_label_box_on_a_strip_lower_than_itself_does_not_panic() {
+        let ctx = egui::Context::default();
+        ctx.begin_pass(egui::RawInput::default());
+        let p = ctx.layer_painter(egui::LayerId::background());
+        for h in [0.0_f32, 3.0, 10.0, 30.0] {
+            let bounds = Rect::from_min_size(pos2(0.0, 100.0), vec2(400.0, h));
+            label_box(&p, pos2(50.0, 120.0), "S/N 4.2 dB", Color32::WHITE, bounds);
+        }
+        ctx.end_pass().drop_without_applying_deltas();
     }
 }

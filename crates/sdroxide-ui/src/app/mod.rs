@@ -19,36 +19,58 @@
 //! below directly; what they expose *to each other* is marked
 //! `pub(in crate::app)`, which is as wide as anything here ever gets.
 
+/// ADS-B SETUP → Range log: setups and their days.
+#[cfg(not(target_arch = "wasm32"))]
+mod adsb_range_tab;
 pub(in crate::app) mod alerts;
+mod amp;
 pub(in crate::app) mod awards;
 pub(in crate::app) mod bands;
+pub(in crate::app) mod checkup;
 pub(in crate::app) mod drm;
+mod duo_power;
 pub(in crate::app) mod frame;
 pub(in crate::app) mod grid_tracker;
 pub(in crate::app) mod hd;
 pub(in crate::app) mod hfdl;
 pub(in crate::app) mod ism;
 pub(in crate::app) mod logbook;
+pub(in crate::app) mod mean;
 pub(in crate::app) mod morse;
 pub(in crate::app) mod net;
+pub(in crate::app) mod palette;
 pub(in crate::app) mod panels;
 pub(crate) mod persist;
+pub(in crate::app) mod playback;
 pub(in crate::app) mod publicsdr;
 pub(in crate::app) mod qo100;
 pub(in crate::app) mod rds;
+/// Scanner → PANO: the full-band strip recorded into SQLite.
+#[cfg(not(target_arch = "wasm32"))]
+mod recorder_tab;
 pub(in crate::app) mod sat;
 pub(in crate::app) mod save_text;
 pub(in crate::app) mod scanner;
 pub(in crate::app) mod settings;
 pub(in crate::app) mod solar;
+pub(in crate::app) mod sonde;
+pub(in crate::app) mod sonde_card;
 pub(in crate::app) mod spectrum;
 pub(in crate::app) mod speech;
 pub(in crate::app) mod spots;
 pub(in crate::app) mod top_bar;
+pub(in crate::app) mod tx_audio;
+pub(in crate::app) mod undocked;
 pub(crate) mod util;
+pub(in crate::app) mod welcome;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod window_fit_tests;
 pub(in crate::app) mod windows;
 pub(in crate::app) mod winlink;
+pub(in crate::app) mod workplaces;
+pub(in crate::app) mod wxsat;
 
+use crate::i18n::tr;
 use std::sync::{Arc, Mutex};
 
 use eframe::egui;
@@ -67,8 +89,8 @@ use self::panels::fsq::fsq_load_contacts;
 use self::panels::rf_paint::RfPaintUi;
 use self::panels::sstv::SstvUi;
 use self::persist::{
-    load_alerts_settings, load_broadcast_stations, load_morse_progress, load_qso_log,
-    load_speech_settings, load_ui_settings,
+    load_alerts_settings, load_broadcast_stations, load_filter_presets, load_hfdl_channels,
+    load_morse_progress, load_qso_log, load_speech_settings, load_ui_settings,
 };
 use self::settings::servers::TciServerStatus;
 use self::settings::{SatEditState, SettingsTab, TestOutcome};
@@ -123,13 +145,41 @@ pub struct SdroxideApp {
     /// Latest spectrum frame, shared with the GPU waterfall callback — the Arc
     /// makes the per-repaint handoff a refcount bump instead of a bins clone.
     frame: Option<std::sync::Arc<SpectrumFrame>>,
+    /// The S/N guide's accumulated mean, while it is on.
+    snr_grid: Option<crate::mean_spectrum::MeanGrid>,
+    /// The S/N guide as last computed, for the spectrum widget.
+    snr_last: Option<std::sync::Arc<crate::mean_spectrum::Guide>>,
+    /// LABELS BY S/N: each spot's label decision and fade, see
+    /// [`crate::app::spectrum::SnrLabels`].
+    snr_labels: std::cell::RefCell<crate::app::spectrum::SnrLabels>,
+    /// The catalogues LABELS BY S/N offers beyond the broadcast list, read
+    /// once when it first needs them: the whole EiBi schedule, and Aoki's
+    /// list (`Err` says why there is none: not imported, unreadable).
+    catalog_schedule: Option<std::sync::Arc<Vec<sdroxide_types::BroadcastStation>>>,
+    catalog_aoki: Option<Result<std::sync::Arc<Vec<crate::catalogs::AokiEntry>>, String>>,
+    /// [`crate::catalogs::imports`] when Aoki's list was last read.
+    catalog_imports: u64,
     /// Latest full-band frame, from a direct-sampling front end that can see far
     /// more than the IQ it delivers. `None` on every other backend, which is
     /// also how the UI decides whether to offer the strip at all.
     wide_frame: Option<std::sync::Arc<SpectrumFrame>>,
+    /// The S/N and SK means over the full-band strip, kept while either line
+    /// is on (see `wide_guide_note_frame`).
+    wide_grid: Option<crate::mean_spectrum::MeanGrid>,
+    wide_guide: Option<std::sync::Arc<crate::mean_spectrum::Guide>>,
     /// Scrolling history behind the full-band strip.
     wide_wf: crate::widgets::wide_spectrum::WideWaterfall,
+    /// The strip's recorder and its inventory (Scanner → PANO).
+    #[cfg(not(target_arch = "wasm32"))]
+    rec_tab: recorder_tab::RecTab,
     meters: Option<Meters>,
+    /// The last SWR the radio reported while on the air — kept after the over
+    /// ends, so the tune box can still show what the antenna was matched to.
+    /// Cleared when a different radio is connected.
+    last_swr: Option<f32>,
+    /// The ELAD receive socket the XVTR chip moved off when it was lit, so
+    /// putting the chip out puts the receiver back where it was.
+    xvtr_prev_ant: Option<String>,
     memories: Vec<MemoryChannel>,
     mem_folders: Vec<MemoryFolder>,
     /// The scanner's settings, mirrored from the engine and edited in place —
@@ -158,6 +208,11 @@ pub struct SdroxideApp {
     /// this controller has no connection to redial.
     retry_at: Option<f64>,
     retry_backoff: f64,
+    /// The redial is held rather than armed: the connection was refused for a
+    /// certificate nothing trusts, and dialling again would only be refused
+    /// again. Released by the operator trusting it — here, or on another tab
+    /// of the same station — or pressing Reconnect. See [`Self::arm_retry`].
+    cert_hold: bool,
     /// Persistent, non-fatal operator notice (e.g. radio audio input
     /// unavailable / mono card selected for IQ). Shown as a warning banner.
     radio_notice: Option<String>,
@@ -169,6 +224,9 @@ pub struct SdroxideApp {
     /// The startup version check still in flight, if there is one.
     update_fetch: Option<std::sync::mpsc::Receiver<String>>,
     sent_cfg: Option<SpectrumConfig>,
+    /// What the engine was last told about a hole in the picture
+    /// ([`Command::SetViewUncovered`]); `None` until the first frame.
+    sent_uncovered: Option<bool>,
     desired_cfg: Option<SpectrumConfig>,
     desired_at: f64,
     /// What this machine's renderer will carry, gathered once when the window
@@ -291,6 +349,16 @@ pub struct SdroxideApp {
     /// factor, for the same reason — and so the zoom is left alone in between,
     /// where it belongs to egui's own ctrl+plus / ctrl+minus.
     applied_ui_font: sdroxide_types::FontSize,
+    /// The interface language last loaded, for the same reason: the picker in
+    /// the UI tab takes effect on the next frame. Per tab like the look, so a
+    /// second tab holding the setting from before the change does not switch
+    /// the whole window back.
+    applied_language: sdroxide_types::UiLanguage,
+    /// The waterfall interpolation this tab last agreed with the other tabs
+    /// on (`theme::waterfall_smooth`). A copy that differs from it was changed
+    /// here, by the UI tab or the FFT popup; a shared value that differs was
+    /// changed in another tab.
+    applied_smooth: bool,
     /// Spoken announcements: the state machine that decides what to say, and
     /// the synthesizer that says it. Always present — switched off, it holds a
     /// null sink and costs a comparison per event.
@@ -303,6 +371,10 @@ pub struct SdroxideApp {
     /// the whole station: every radio tab holds the same one.
     alerts: alerts::AlertRuntime,
     radio_cfg: Option<sdroxide_types::RadioConfig>,
+    /// The config of the radio lent to this one as its panadapter receiver,
+    /// by id: its diversity filter is the one this radio's DIV box drives
+    /// (#637). Loaded once per lender rather than every frame.
+    div_lender: Option<(u32, sdroxide_types::RadioConfig)>,
     /// The converter offset being typed on the Radio tab, in Hz. Held apart
     /// from `radio_cfg` because every other field on that tab is written to
     /// `radio.json` as it is typed, and the engine rereads that file whenever it
@@ -370,15 +442,13 @@ pub struct SdroxideApp {
     /// Take a SpyServer in its VFO+FFT shape rather than wideband. No effect on
     /// a KiwiSDR, which has only one shape.
     public_sdr_low_bw: bool,
-    /// The receiver whose **USE** is waiting to be confirmed.
-    ///
-    /// USE replaces the radio the operator is on, and a radio is a station's
-    /// worth of setting up — issue #254 is somebody losing an IC-9700 to a
-    /// SpyServer on one click, with the tab still carrying the Icom's name
-    /// afterwards. So the row's button arms this instead of acting, and the
-    /// window puts the choice, and the way out of it, in front of the list.
-    /// `None` is the ordinary state.
-    public_sdr_confirm: Option<Box<sdroxide_types::PublicSdrEntry>>,
+    /// The window shows the map rather than the list.
+    // Why: HDZ 2026-11-04: "eine Karte für die SDR-Stationen dran machen".
+    public_sdr_map: bool,
+    /// The map's view and the receivers a click on it picked.
+    public_sdr_map_state: crate::publicsdr_map::PublicSdrMapState,
+    /// When `on_public_sdr` last asked the controller, and its answer.
+    on_public_sdr_cache: std::cell::Cell<(f64, bool)>,
     /// FlexRadios found by the last SmartSDR "Discover" listen.
     smartsdr_devices: Vec<sdroxide_types::SmartSdrDevice>,
     /// Result of the last SmartSDR "Test connection".
@@ -450,6 +520,26 @@ pub struct SdroxideApp {
     /// HFDL: filter for the decode log; matches a kind, a ground station or the
     /// payload details.
     hfdl_filter: String,
+    /// The operator's own HFDL channels, in kHz (`hfdl_channels.json`) — the
+    /// busy assigned frequencies that are not in the published plan, drawn as
+    /// one-click chips beside it in the HFDL panel.
+    hfdl_channels: Vec<u32>,
+    /// HFDL: the band whose channels the chip row shows, when the operator has
+    /// picked one other than the dial's; and the dial's band last frame, so a
+    /// retune to another band brings the row with it.
+    hfdl_band_shown: Option<u32>,
+    hfdl_band_seen: u32,
+    /// HFDL: the feeds being edited while their popup is open (the station id
+    /// is typed into this, and sent when the field is left).
+    hfdl_outputs_edit: Option<sdroxide_types::HfdlOutputs>,
+    /// ...and the JSON targets as typed, `host:port, host:port`.
+    hfdl_json_draft: Option<String>,
+    /// The operator's own filter presets (`filter_presets.json`), each in
+    /// place of one of a mode's built-in chips in the BW popup.
+    filter_presets: Vec<sdroxide_types::CustomFilterPreset>,
+    /// The filter preset being edited in the BW popup after a right-click on
+    /// its chip, if any.
+    preset_edit: Option<top_bar::PresetEdit>,
     show_settings: bool,
     /// Scroll the Settings window back to its tab bar on the frame it opens.
     /// The window's scroll offset is egui memory, which outlives both the
@@ -462,6 +552,8 @@ pub struct SdroxideApp {
     voice: sdroxide_types::VoiceStatus,
     show_voice: bool,
     voice_name_edit: Option<(usize, String)>,
+    /// The TX Audio window (the transmit voice chain) and its own state.
+    tx_audio: tx_audio::TxAudioUi,
     /// When the band/mode, FFT and skimmer popups opened (egui time), for their
     /// auto-fade.
     mode_popup_since: Option<f64>,
@@ -504,6 +596,21 @@ pub struct SdroxideApp {
     /// dropped if the start never takes. See
     /// [`Self::poll_recording_timer`].
     rec_clip: Option<(i64, u16)>,
+    /// The silence auto-split hold, in seconds, or `None` when it is off.
+    ///
+    /// While armed, the MP3 recording follows the receiver's squelch: a file
+    /// starts when the squelch opens and the one running is closed after this
+    /// many seconds of silence, so a session of many transmissions becomes one
+    /// stamped file each rather than one file that grows all afternoon (issue
+    /// #546). UI-owned and session-only, exactly like
+    /// [`Self::recording_stop_at`], and ticked once a frame by
+    /// [`Self::poll_recording_gate`] — for a tab that is not on screen as well
+    /// as the one that is, so a monitor left in the background still splits.
+    rec_gate_s: Option<u16>,
+    /// Everything the gate carries between frames — the run of silence, a start
+    /// still pending, and the holds that stop a manual stop or a refused
+    /// start being undone every frame. See [`Self::poll_recording_gate`].
+    rec_gate: top_bar::RecGate,
     /// Fade clock for the receive-filter popup behind the BW chip, like
     /// `nr_popup_since`.
     bw_popup_since: Option<f64>,
@@ -519,11 +626,64 @@ pub struct SdroxideApp {
     /// it, so widening the window again brings it back.
     band_docked: bool,
     band_dock_visible: bool,
+    /// The ZULETZT rows of the band menu, newest first, and the place being
+    /// worked now (see `workplaces`).
+    workplaces: Vec<sdroxide_types::BandStackEntry>,
+    workplace_track: workplaces::WorkplaceTrack,
+    /// AUX SP's own view of the spectrum — its zoom, pan and layers — swapped
+    /// in for `view` while its window draws, so the two spectra do not mirror
+    /// each other (see `undocked::show_detached_module`).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    aux_view: ViewState,
+    /// The pane the undocked operating panel shows, swapped in for
+    /// `view.digi_pane` while its window draws: that window may sit on the
+    /// decode list while the main window shows another pane.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    panel_window_pane: usize,
+    /// Each tool window's docked/undocked state, by its id — see
+    /// `undocked::tool_window`. Session-only.
+    tool_windows: std::collections::HashMap<String, undocked::ToolWindowState>,
+    /// The operating panel lifted out of its pane as a **floating panel inside
+    /// this window** — an `egui::Window` the window manager knows nothing about,
+    /// so a tiling compositor cannot lose it. See
+    /// `undocked::floating_panel_window`. Session-only.
+    panel_floating: bool,
+    /// When the operating panel started rising over the panadapter, as a
+    /// curtain, on entering a digital mode; `None` once it is up.
+    curtain_rise_at: Option<f64>,
+    /// The curtain's last partial position (`digi_panel_fraction`), for a
+    /// double-click on the handle to go back to from all the way up.
+    digi_curtain_prev: f32,
+    /// The curtain falling on leaving a digital mode: when it started, from
+    /// where, and the mode to switch to once it is down.
+    curtain_fall: Option<(f64, f32, Mode)>,
+    /// The last mode drawn without a digital panel, to go back to when the lit
+    /// digital mode is clicked again. USB until one has been seen.
+    last_voice_mode: Mode,
+    /// The floating panel rolled up to its title bar.
+    panel_rolled: bool,
+    /// Whether the **module windows** list is open — the ▣ chip's list, also
+    /// on `Ctrl+Alt+W`.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    show_windows: bool,
+    /// The saved window arrangements (`workspaces.json`), edited on Settings →
+    /// UI and recalled with `Ctrl+Alt+1…9, 0`.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    workspaces: Vec<sdroxide_types::Workspace>,
+    /// The name being typed for the next workspace to save.
+    workspace_name: String,
     /// How wide the docked column may be this frame, or `None` where it cannot
     /// dock — see [`top_bar::band_dock_room`]. Settled at the top of the frame
     /// from this app's own column, before the top bar draws the chip that
     /// shows and hides it.
     band_dock_room: Option<f32>,
+    /// The height the CW panel needs to show its fixed rows and a receive pane
+    /// of its minimum height, measured as it was laid out last frame. The CW
+    /// split gives the panel at least this; see `cw_panel`.
+    cw_panel_floor: f32,
+    /// The height of the CW panel's rows under its receive pane (transmit box,
+    /// buttons, message row) as they were laid out last frame.
+    cw_rows_below: f32,
     /// The layout in force last frame, so a change can re-apply the style
     /// metrics (chip padding, text sizes) exactly once instead of every frame.
     tier: crate::layout::Tier,
@@ -543,6 +703,9 @@ pub struct SdroxideApp {
     mem_edit: Option<self::windows::MemoryEdit>,
     /// One-shot: focus the name field on the frame after EDT was clicked.
     mem_edit_focus: bool,
+    /// When CLEAR was clicked once; it asks to be clicked again within
+    /// `MEM_CLEAR_ARM_S` (issue #755).
+    mem_clear_armed: Option<f64>,
     // Skimmer (CW etc.) spots, newest merge-by-id.
     skimmer_spots: Vec<SkimmerSpot>,
     /// Per-spot last-active timestamp (egui seconds), so a box fades out over
@@ -564,6 +727,12 @@ pub struct SdroxideApp {
     /// the logbook list does not re-sort and re-group the whole log on every
     /// frame it is open. See `logbook::LogView`.
     log_view: crate::app::logbook::LogView,
+    /// The command palette (Ctrl+K). See [`palette`].
+    palette: crate::app::palette::Palette,
+    /// The station check window is open. See [`checkup`].
+    show_check: bool,
+    /// The welcome walkthrough. See [`welcome`].
+    welcome: crate::app::welcome::Welcome,
     /// QSOs worked since this run started, which is what the FT8 panel's
     /// "Session" readout counts. Deliberately not derived from the logbook: the
     /// log is persisted and grows for ever, so counting it would report every
@@ -631,6 +800,10 @@ pub struct SdroxideApp {
     fsq_rx_images: Vec<egui::TextureHandle>,
     /// Picked-image inbox for FSQ image transmit (raw file bytes).
     fsq_img_inbox: std::sync::Arc<std::sync::Mutex<Option<Vec<u8>>>>,
+    /// Mercury / Data2G: who the panel's CONNECT button calls.
+    tnc_target: String,
+    /// Mercury / Data2G: the line being typed to the connected station.
+    tnc_draft: String,
     /// Packet: who the terminal's CONNECT button calls.
     packet_target: String,
     /// Packet: the digipeater path typed beside it.
@@ -683,12 +856,46 @@ pub struct SdroxideApp {
     adsb_status: Option<Box<sdroxide_types::AdsbStatus>>,
     /// ADS-B: the radar picture's pan/zoom and which target is selected.
     adsb_map: crate::adsb_map::AdsbMapState,
+    /// Routes by callsign and airport places, fetched as aircraft are heard
+    /// (see [`crate::adsb_route`]).
+    adsb_routes: crate::adsb_route::RouteBook,
+    /// Where this station hears aircraft, by bearing and distance, by the
+    /// hour (see [`crate::adsb_coverage`]). Fed as each table arrives.
+    adsb_coverage: crate::adsb_coverage::CoverageBook,
+    /// How far each setup hears, by day, in SQLite (see
+    /// [`crate::adsb_range`]). Fed as each table arrives.
+    #[cfg(not(target_arch = "wasm32"))]
+    adsb_range: adsb_range_tab::RangeTab,
+    /// Every aircraft heard, a line a day, and the types learnt from them
+    /// (see [`crate::adsb_log`]). Fed as each table arrives.
+    adsb_log: crate::adsb_log::SightingBook,
+    /// Where each aircraft went, thinned, a file a day
+    /// (see [`crate::adsb_tracks`]). Fed as each table arrives.
+    #[cfg(not(target_arch = "wasm32"))]
+    adsb_tracks: crate::adsb_tracks::TrackBook,
+    /// The DWD precipitation radar for the ADS-B map's WEATHER layer.
+    adsb_wx: crate::adsb_wx::WxRadar,
+    /// Cloud and storm cells for the ADS-B map's CLOUDS and STORMS layers.
+    adsb_clouds: crate::adsb_clouds::CloudLayer,
+    /// The note beside the 1090.000 chip after a gain save or recall, and
+    /// when it was set.
+    adsb_gain_note: Option<(String, i64)>,
     /// ADS-B: filter for the aircraft list; matches a callsign or an address.
     adsb_filter: String,
     /// ADS-B: the decoder's own settings window is open.
     show_adsb_setup: bool,
     adsb_sort: panels::adsb::AdsbSort,
     adsb_sort_desc: bool,
+    adsb_log_sort: panels::adsb::LogSort,
+    adsb_log_desc: bool,
+    /// The day the sighting log shows; `None` is today, following midnight.
+    adsb_log_day: Option<String>,
+    /// The log shows the week ending with its day instead of the day.
+    adsb_log_week: bool,
+    /// The lines the log showed last, for its chart on the right.
+    adsb_log_shown: Vec<crate::adsb_log::Sighting>,
+    /// The log shows only the aircraft in the live table now (today only).
+    adsb_log_live: bool,
     /// AIS: the vessel table and everything the decoder is seeing, as the
     /// engine last sent it. Boxed for the reason the ADS-B one is — a busy
     /// estuary's table, each row carrying a trail, is far larger than anything
@@ -744,6 +951,10 @@ pub struct SdroxideApp {
     /// The last decode the user clicked (not REPLY): its call and map
     /// location, shown as a faint preview marker distinct from the active DX.
     digi_preview: Option<(String, (f64, f64))>,
+    /// Height the station card under the FT8/FT4 map took last frame, taken
+    /// off the map's height this frame so the two together keep to the map's
+    /// budget.
+    digi_map_card_h: f32,
     /// Animated centre/zoom of the FT8 world map (eased toward the fit target).
     map_view: crate::widgets::worldmap::MapView,
     /// Which decoded stations are currently up, and how brightly. Shared with
@@ -775,6 +986,19 @@ pub struct SdroxideApp {
     daylight_at: f64,
     /// The BANDS window.
     show_bands: bool,
+    /// The PLAYBACK window's state — see [`playback::PlaybackUi`].
+    pub(in crate::app) playback: playback::PlaybackUi,
+    /// The WEATHER SATELLITES window and the picture it shows — see
+    /// [`wxsat::WxsatUi`].
+    wxsat: wxsat::WxsatUi,
+    /// The RADIOSONDES window, its map and the SondeHub layer — see
+    /// [`sonde::SondeUi`].
+    sonde: sonde::SondeUi,
+    /// The TRANSMIT window — what the compact strip's TX chip opens. A window
+    /// rather than a drop-down so it can be dragged off whatever it would
+    /// otherwise cover (the S-meter, on most layouts) and left open through an
+    /// over (issue #525).
+    show_tx_window: bool,
     /// The propagation field rendered to pixels, rebuilt only when it moves.
     prop_heat: crate::prop_map::PropHeat,
     /// The grey-line (night/twilight) overlay rendered to pixels, rebuilt at
@@ -824,6 +1048,15 @@ pub struct SdroxideApp {
     show_spots: bool,
     /// Show only spots that fall inside the current panadapter view span.
     spot_in_view_only: bool,
+    /// The SPOTS window's map: its view, and the spot it marks — picked in
+    /// the list or by its label on the waterfall.
+    spots_map_view: crate::widgets::worldmap::MapView,
+    spots_map_pick: Vec<Spot>,
+    /// The SPOTS map's placed spots, kept while the shown list is unchanged.
+    spots_map_cache: spots::SpotsMapCache,
+    /// The next LIST frame scrolls the first pick into view: set by a pick
+    /// on the map or the waterfall, cleared once the list has shown it.
+    spots_list_focus: bool,
     /// Fuzzy search query for the spot list. Narrows the list in the SPOTS
     /// window only — the waterfall labels are positioned by frequency, so
     /// reordering them by match quality would mean nothing.
@@ -835,6 +1068,10 @@ pub struct SdroxideApp {
     /// UTC minute rolls over — the finest granularity a schedule changes at —
     /// rather than every frame.
     broadcast_spots: Vec<Spot>,
+    /// The labels TCI clients placed on this radio with `SPOT:`, from its own
+    /// engine — never borrowed from the station radio as `spots` are, because
+    /// they mark this radio's panorama.
+    tci_spots: Vec<Spot>,
     /// The UTC minute `broadcast_spots` was built for.
     broadcast_minute: i64,
     /// An in-flight schedule download, if one is running.
@@ -860,6 +1097,12 @@ pub struct SdroxideApp {
     /// like the network config above.
     tci_srv_edit: sdroxide_types::TciServerConfig,
     tci_srv_seeded: bool,
+    /// The TCI server config this radio's engine last announced — adopted on
+    /// every `RadioEvent::StationConfig`, unlike the edit copy above, because
+    /// it is what the roster reports for this radio to the other tabs (their
+    /// Servers page names the ports already taken) and what Settings → Radio
+    /// shows. `None` until the engine has spoken.
+    tci_srv_cfg: Option<sdroxide_types::TciServerConfig>,
     /// Live server status (bound address, connected clients, bind error) from
     /// `RadioEvent::TciServerStatus`.
     tci_srv_status: Option<TciServerStatus>,
@@ -871,9 +1114,31 @@ pub struct SdroxideApp {
     /// UI-owned editable copy, seeded from the engine like the configs above.
     wsjtx_edit: sdroxide_types::WsjtxConfig,
     wsjtx_seeded: bool,
+    // ── Received pictures → FTP ──
+    /// UI-owned editable copy, seeded from the engine like the configs above.
+    picup_edit: sdroxide_types::PictureUploadConfig,
+    picup_seeded: bool,
+    /// Where received pictures are saved: the dialog's copy, seeded like the
+    /// configs above.
+    folders_edit: sdroxide_types::PictureFolders,
+    folders_seeded: bool,
+    /// When a TEST went out, while its answer is awaited. Cleared by the
+    /// answer, or after a while if none comes (the station may have gone).
+    picup_test_pending: Option<f64>,
+    /// The last TEST's answer, with the certificate the server presented.
+    picup_test: Option<sdroxide_types::PictureUploadStatus>,
+    /// How the most recent picture upload went.
+    picup_last: Option<sdroxide_types::PictureUploadStatus>,
     /// Live status from `RadioEvent::RigctldStatus`. Same shape as the TCI
     /// server's, so the two share one status type.
     rigctld_status: Option<TciServerStatus>,
+    /// Mode-S Beast in and out, as the station has it, and the edit the
+    /// settings dialog and the ADS-B panel work on. Seeded from the station
+    /// config, like `rigctld_edit`.
+    beast_edit: sdroxide_types::BeastConfig,
+    beast_seeded: bool,
+    /// Live status of the Beast output, from `RadioEvent::BeastStatus`.
+    beast_status: Option<TciServerStatus>,
     /// Editable "extra cluster commands" (one per line), split into
     /// `net_cfg_edit.cluster.commands` on apply.
     net_cluster_cmds: String,
@@ -889,6 +1154,44 @@ pub struct SdroxideApp {
     login_tests:
         std::collections::HashMap<sdroxide_types::LoginTarget, sdroxide_types::LoginTestResult>,
     login_tests_pending: std::collections::HashSet<sdroxide_types::LoginTarget>,
+    /// What the last Wavelog connection check found — the station locations
+    /// the settings offer, and a certificate waiting to be trusted. Not
+    /// persisted, for the reason `login_tests` is not.
+    wavelog_probe: Option<sdroxide_types::WavelogProbe>,
+    /// When (egui time) the Wavelog retry queue is next looked at. See
+    /// `SdroxideApp::wavelog_retry_tick`.
+    wavelog_retry_at: f64,
+    /// QSOs Wavelog refused outright this session — a callsign that is not
+    /// the location's, say. Left out of the automatic retry, which would only
+    /// be refused again every few minutes until the settings change; the
+    /// "send unsent" button still includes them, and a restart forgets.
+    wavelog_refused: std::collections::HashSet<u64>,
+    /// How far each Wavelog station location has been downloaded into the
+    /// logbook — see [`sdroxide_types::WavelogSyncState`].
+    wavelog_sync: sdroxide_types::WavelogSyncState,
+    /// When (egui time) the next Wavelog download is due. 0 until the first
+    /// look, which schedules one shortly after start.
+    wavelog_sync_at: f64,
+    /// When the running download was asked for (egui time); `None` when none
+    /// is. Lets a download whose end never arrived — an engine restarted
+    /// under it — stop blocking the next one.
+    wavelog_sync_running: Option<f64>,
+    /// What the running download has done so far, for the line it ends with.
+    wavelog_sync_tally: sdroxide_types::WavelogMerge,
+    /// The last download's outcome, for the settings tab.
+    wavelog_sync_status: Option<String>,
+    /// A download the settings tab asked for (`Some(full)`), picked up by the
+    /// frame's tick. A cell because the settings are drawn through `&self`.
+    wavelog_sync_request: std::cell::Cell<Option<bool>>,
+    /// A full resync's download as it arrives: the contacts, and the highest
+    /// record id seen per location.
+    wavelog_resync_rx: Option<(Vec<QsoRecord>, std::collections::BTreeMap<u32, u64>)>,
+    /// A full resync worked out and waiting for the operator to approve or
+    /// discard it in the settings tab, with the cursors it leaves behind.
+    wavelog_resync: Option<(sdroxide_types::WavelogResync, std::collections::BTreeMap<u32, u64>)>,
+    /// The operator's answer to `wavelog_resync` — apply (`true`) or discard —
+    /// carried out by the frame's tick, for the reason the request is a cell.
+    wavelog_resync_answer: std::cell::Cell<Option<bool>>,
     /// Inbox for an ADIF file chosen via the native "Import" dialog (a picker
     /// thread writes; the UI drains it each frame).
     adif_import_inbox: crate::download::LoadInbox,
@@ -990,6 +1293,20 @@ pub struct SdroxideApp {
     /// The switching devices the engine's machine can see, from
     /// [`sdroxide_types::DeviceProbe::Relays`].
     relay_devices: Vec<sdroxide_types::RelayDevice>,
+    /// The Hardrock amplifier, mirrored from [`RadioEvent::AmpStatus`] and
+    /// replayed on connect like the T/R switch's.
+    amp_status: sdroxide_types::AmpStatus,
+    /// The Amplifier settings tab's working copy, seeded once like the relay's.
+    amp_edit: sdroxide_types::AmpConfig,
+    amp_seeded: bool,
+    /// The AMP window, and which reading its meter shows.
+    show_amp: bool,
+    /// The AMP window's last state has been read back from the settings.
+    amp_restored: bool,
+    /// When the AMP window's place or picks last changed and are still to be
+    /// written to the settings file.
+    amp_save_at: Option<f64>,
+    amp_meter: amp::AmpMeters,
     /// The station's IARU region, as the General tab's dropdown last showed it.
     ///
     /// Unlike the config buffers around it this is not seeded-once-then-owned
@@ -1060,6 +1377,12 @@ pub struct SdroxideApp {
     /// [`crate::multi::MultiApp`] after the frame — the same arrangement the
     /// solar window's LOCK button uses.
     radio_tab_requests: Vec<RadioTabRequest>,
+    /// Whether another radio is open to paste onto; set by the shell each
+    /// frame, so the 📋 chip only shows where it can do something.
+    clip_peers: bool,
+    /// What the shell's clipboard holds, if anything (chip lit on every
+    /// radio while it does; the tooltip names it).
+    clip: Option<Clip>,
     /// The radio rename in progress on the settings page: (radio id, text as
     /// typed). UI-owned until the edit commits — the roster republishes every
     /// frame, and a field bound straight to it would fight the keyboard —
@@ -1120,6 +1443,20 @@ pub(crate) struct RadioChip {
     /// `/ws`. It is not offered for closing anywhere, because no station will
     /// let go of it.
     pub first_of_station: bool,
+    /// This radio's built-in TCI server as its engine announced it — `None`
+    /// until it has. Each radio binds its own server, so a port is only taken
+    /// for the radio being edited if another radio of the same station holds
+    /// it; Settings → Servers reads that off here.
+    pub tci: Option<TciBrief>,
+}
+
+/// One radio's TCI server in a word: whether it is on, on which port, and
+/// whether the engine failed to bind it (the port held by another program).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TciBrief {
+    pub enabled: bool,
+    pub port: u16,
+    pub failed: bool,
 }
 
 impl RadioChip {
@@ -1135,7 +1472,7 @@ pub(crate) fn radio_name(roster: &[RadioChip], id: u32) -> String {
     roster
         .iter()
         .find(|c| c.id == id)
-        .map_or_else(|| format!("radio {}", id + 1), |c| c.display_name().to_string())
+        .map_or_else(|| tr!("app-radio", id = id + 1), |c| c.display_name().to_string())
 }
 
 /// A radio-management action requested from inside a tab (the settings
@@ -1144,6 +1481,10 @@ pub(crate) enum RadioTabRequest {
     /// Switch to this radio, carrying the settings dialog along: the origin's
     /// closes, the target's opens on its Radio page.
     Focus(u32),
+    /// [`RadioTabRequest::Focus`], opening on the Servers page instead: the
+    /// radio picker there switches which radio's TCI server is edited, and
+    /// that server is the target tab's, reached through its own engine.
+    FocusServers(u32),
     /// Put another radio in a roster. `station` is empty for this machine's own
     /// — the "+" the shell has always had — and otherwise the station key of a
     /// connection ([`SdroxideApp::station_key`]), which asks the station at the
@@ -1158,9 +1499,15 @@ pub(crate) enum RadioTabRequest {
     /// pointed at the receiver that was picked, rather than arriving blank with
     /// its settings page open for an address to be typed into. `None` is the
     /// plain "+" chip, which does exactly that.
+    ///
+    /// `name` is the name the new radio is given; `None` leaves it to be named
+    /// after its interface, as before. "Public SDRs" gives the receiver's
+    /// directory name (HDZ 2026-11-04). Only for a radio on this machine: a
+    /// radio added at a station is named there.
     Add {
         station: String,
         preset: Option<Box<sdroxide_types::RadioConfig>>,
+        name: Option<String>,
     },
     /// Open somebody else's station as a tab of its own: dial this WebSocket
     /// URL and, if it answers, show it under `name`. Queued by the **Remote**
@@ -1217,6 +1564,43 @@ pub(crate) enum RadioTabRequest {
     /// connection stays where it was put for the session and comes back at the
     /// end of the strip next time.
     Reorder(Vec<u32>),
+    /// The clipboard (📋): copy this radio's frequency, mode and filter into
+    /// the shell's clipboard, paste the clipboard onto this radio, or empty
+    /// it. The shell holds the clipboard; it stays filled while the operator
+    /// moves between radios, so one copy can be pasted onto several.
+    Clip(ClipAct),
+}
+
+/// What a click on the clipboard chip asks the shell to do.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum ClipAct {
+    /// Fill the clipboard from this radio.
+    Copy(Clip),
+    /// Lay the clipboard on this radio; the clipboard stays filled.
+    Paste,
+    /// Empty the clipboard.
+    Clear,
+}
+
+/// What the clipboard carries from one radio to another: the dial, the mode
+/// and the passband.
+// Why: HDZ 2026-11-12: "eine Funktion für die Übertragung von Frequenzen
+//      zusammen mit dem Betriebsmode … kopieren nur im Programm selber, meist
+//      von einem Empfänger zum anderen"; "wenn ich zum ersten Mal klicke,
+//      sollte ein kleines Clipboard gefüllt werden, was, wenn ich das Radio
+//      wechsle, gefüllt bleibt".
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Clip {
+    pub hz: f64,
+    pub mode: sdroxide_types::Mode,
+    pub lo: f32,
+    pub hi: f32,
+}
+
+/// The pure half of [`SdroxideApp::tx_chrome_ok`], so the rule can be tested
+/// without a radio, a mode or a window.
+pub(in crate::app) fn tx_chrome_ok(tx_capable: bool, mode: sdroxide_types::Mode) -> bool {
+    tx_capable && !mode.is_rx_only()
 }
 
 impl SdroxideApp {
@@ -1240,6 +1624,7 @@ impl SdroxideApp {
         // reads them, or the first frame flashes the default theme at the
         // default scale.
         let ui_settings = load_ui_settings(storage);
+        let band_dock = persist::load_band_dock();
         crate::theme::set_look(
             ui_settings.theme,
             ui_settings.button_style,
@@ -1250,10 +1635,13 @@ impl SdroxideApp {
             ui_settings.waterfall_font_size,
             ui_settings.menu_font_size,
         );
+        crate::widgets::channels::set_country(ui_settings.country);
         crate::theme::set_spot_colors(&ui_settings.spot_colors);
         crate::theme::set_bandplan_colors(&ui_settings.bandplan_colors);
         crate::theme::set_map_cities(ui_settings.map_cities);
+        crate::theme::set_waterfall_smooth(ui_settings.waterfall_smooth);
         crate::theme::set_ui_zoom(ui_settings.ui_zoom);
+        crate::i18n::set_language(ui_settings.language);
         crate::theme::apply(egui_ctx);
         // What this renderer will carry. Gathered here because it is the one
         // place that holds the render state and the controller at once, and
@@ -1293,9 +1681,21 @@ impl SdroxideApp {
             caps: None,
             state: RadioState::default(),
             frame: None,
+            snr_grid: None,
+            snr_last: None,
+            snr_labels: Default::default(),
+            catalog_schedule: None,
+            catalog_aoki: None,
+            catalog_imports: 0,
             wide_frame: None,
+            wide_grid: None,
+            wide_guide: None,
             wide_wf: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            rec_tab: Default::default(),
             meters: None,
+            last_swr: None,
+            xvtr_prev_ant: None,
             memories: Vec::new(),
             mem_folders: Vec::new(),
             scanner: sdroxide_types::ScannerConfig::default(),
@@ -1305,8 +1705,10 @@ impl SdroxideApp {
             error: None,
             retry_at: None,
             retry_backoff: RETRY_MIN_S,
+            cert_hold: false,
             radio_notice: None,
             sent_cfg: None,
+            sent_uncovered: None,
             desired_cfg: None,
             desired_at: 0.0,
             sent_skim_view: None,
@@ -1343,10 +1745,13 @@ impl SdroxideApp {
             ui_settings,
             applied_look: (ui_settings.theme, ui_settings.button_style, ui_settings.window_style),
             applied_ui_font: ui_settings.menu_font_size,
+            applied_language: ui_settings.language,
+            applied_smooth: ui_settings.waterfall_smooth,
             speech: speech::SpeechRuntime::new(load_speech_settings(storage)),
             speech_voices: Vec::new(),
             alerts: alerts::AlertRuntime::station(load_alerts_settings(storage)),
             radio_cfg: None,
+            div_lender: None,
             converter_edit_hz: None,
             range_edit: None,
             rx_site_edit: None,
@@ -1379,7 +1784,9 @@ impl SdroxideApp {
             public_sdr_free_only: true,
             public_sdr_in_band: false,
             public_sdr_low_bw: false,
-            public_sdr_confirm: None,
+            public_sdr_map: false,
+            public_sdr_map_state: Default::default(),
+            on_public_sdr_cache: std::cell::Cell::new((f64::NEG_INFINITY, false)),
             smartsdr_devices: Vec::new(),
             smartsdr_test_result: None,
             pluto_devices: Vec::new(),
@@ -1409,11 +1816,19 @@ impl SdroxideApp {
             hfdl_status: None,
             hfdl_map: crate::hfdl_map::HfdlMapState::default(),
             hfdl_filter: String::new(),
+            hfdl_channels: load_hfdl_channels(storage),
+            hfdl_band_shown: None,
+            hfdl_band_seen: 0,
+            hfdl_outputs_edit: None,
+            hfdl_json_draft: None,
+            filter_presets: load_filter_presets(storage),
+            preset_edit: None,
             show_settings: false,
             settings_scroll_top: true,
             voice: sdroxide_types::VoiceStatus::default(),
             show_voice: false,
             voice_name_edit: None,
+            tx_audio: tx_audio::TxAudioUi::new(storage),
             mode_popup_since: None,
             fft_popup_since: None,
             skimmer_popup_since: None,
@@ -1424,12 +1839,39 @@ impl SdroxideApp {
             rec_popup_since: None,
             recording_stop_at: None,
             rec_clip: None,
+            rec_gate_s: None,
+            rec_gate: Default::default(),
             bw_popup_since: None,
             duplex_popup_since: None,
             rpt_tone_popup_since: None,
-            band_docked: false,
-            band_dock_visible: false,
+            // A station that keeps the band/mode selector docked gets it back
+            // on the next start — per radio, and presentation only: the dock's
+            // own width rule (`band_dock_room`) still decides whether there is
+            // room for it this frame. (SWL users group, via sdroxide-brown.)
+            band_docked: band_dock.contains_key(&radio_id),
+            band_dock_visible: band_dock.get(&radio_id).copied().unwrap_or(false),
+            workplaces: persist::load_workplaces(),
+            workplace_track: Default::default(),
+            aux_view: ViewState::default(),
+            panel_window_pane: 0,
+            // Where each tool window was left last time — in its own window or
+            // in this one — so it opens there again.
+            tool_windows: persist::load_tool_windows()
+                .into_iter()
+                .map(|(id, s)| (id, s.into()))
+                .collect(),
+            panel_floating: false,
+            curtain_rise_at: None,
+            digi_curtain_prev: 0.5,
+            curtain_fall: None,
+            last_voice_mode: Mode::Usb,
+            panel_rolled: false,
+            show_windows: false,
+            workspaces: persist::load_workspaces(),
+            workspace_name: String::new(),
             band_dock_room: None,
+            cw_panel_floor: 0.0,
+            cw_rows_below: 0.0,
             // Corrected on the first frame, once the viewport size is known.
             tier: crate::layout::Tier::Desktop,
             ptt: Default::default(),
@@ -1439,6 +1881,7 @@ impl SdroxideApp {
             mem_folder_focus: false,
             mem_edit: None,
             mem_edit_focus: false,
+            mem_clear_armed: None,
             skimmer_spots: Vec::new(),
             skimmer_active_at: std::collections::HashMap::new(),
             digi_decodes: Vec::new(),
@@ -1447,6 +1890,9 @@ impl SdroxideApp {
             text_tx: String::new(),
             qso_log: load_qso_log(storage),
             log_view: Default::default(),
+            palette: Default::default(),
+            show_check: false,
+            welcome: Default::default(),
             session_qsos: 0,
             show_digi_settings: false,
             digi_cfg_edit: sdroxide_types::DigiConfig::default(),
@@ -1467,10 +1913,26 @@ impl SdroxideApp {
             aprs_map: crate::aprs_map::AprsMapState::default(),
             adsb_status: None,
             adsb_map: crate::adsb_map::AdsbMapState::default(),
+            adsb_routes: crate::adsb_route::RouteBook::default(),
+            adsb_coverage: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            adsb_range: Default::default(),
+            adsb_log: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            adsb_tracks: Default::default(),
+            adsb_wx: Default::default(),
+            adsb_clouds: Default::default(),
+            adsb_gain_note: None,
             adsb_filter: String::new(),
             show_adsb_setup: false,
             adsb_sort: panels::adsb::AdsbSort::default(),
             adsb_sort_desc: true,
+            adsb_log_sort: panels::adsb::LogSort::default(),
+            adsb_log_desc: true,
+            adsb_log_day: None,
+            adsb_log_week: false,
+            adsb_log_shown: Vec::new(),
+            adsb_log_live: false,
             ais_status: None,
             ais_map: crate::ais_map::AisMapState::default(),
             ais_filter: String::new(),
@@ -1486,6 +1948,8 @@ impl SdroxideApp {
             vdl2_sort_desc: true,
             aprs_target: String::new(),
             aprs_draft: String::new(),
+            tnc_target: String::new(),
+            tnc_draft: String::new(),
             packet_target: String::new(),
             packet_via: String::new(),
             packet_draft: String::new(),
@@ -1510,6 +1974,7 @@ impl SdroxideApp {
             cw_key_down: false,
             digi_tx_hz_edit: String::new(),
             digi_preview: None,
+            digi_map_card_h: 0.0,
             map_view: Default::default(),
             band_conditions: None,
             band_conditions_fetch: None,
@@ -1517,6 +1982,10 @@ impl SdroxideApp {
             daylight: true,
             daylight_at: f64::NEG_INFINITY,
             show_bands: false,
+            playback: playback::PlaybackUi::default(),
+            wxsat: wxsat::WxsatUi::default(),
+            sonde: sonde::SondeUi::default(),
+            show_tx_window: false,
             digi_stations: Default::default(),
             prop: Default::default(),
             prop_heat: Default::default(),
@@ -1536,15 +2005,20 @@ impl SdroxideApp {
             adopted_spots_gen: None,
             show_spots: false,
             spot_in_view_only: false,
+            spots_map_view: Default::default(),
+            spots_map_pick: Vec::new(),
+            spots_map_cache: Default::default(),
+            spots_list_focus: false,
             spot_search: String::new(),
             broadcast: load_broadcast_stations(),
             broadcast_spots: Vec::new(),
+            tci_spots: Vec::new(),
             broadcast_minute: -1,
             // Kicked off at startup: the first run has no cached schedule, and
             // after that this only fires again when the season turns over.
             // One tab downloads for the whole station; the others read the
             // cache it fills.
-            broadcast_fetch: if station_writer {
+            broadcast_fetch: if station_writer && ui_settings.broadcast_schedule_download {
                 persist::spawn_schedule_fetch(false)
             } else {
                 None
@@ -1566,15 +2040,38 @@ impl SdroxideApp {
             rigctld_seeded: false,
             wsjtx_edit: sdroxide_types::WsjtxConfig::default(),
             wsjtx_seeded: false,
+            picup_edit: sdroxide_types::PictureUploadConfig::default(),
+            picup_seeded: false,
+            folders_edit: sdroxide_types::PictureFolders::default(),
+            folders_seeded: false,
+            picup_test_pending: None,
+            picup_test: None,
+            picup_last: None,
             rigctld_status: None,
+            beast_edit: sdroxide_types::BeastConfig::default(),
+            beast_seeded: false,
+            beast_status: None,
             tci_srv_edit: sdroxide_types::TciServerConfig::default(),
             tci_srv_seeded: false,
+            tci_srv_cfg: None,
             tci_srv_status: None,
             net_cluster_cmds: String::new(),
             net_rbn_cmds: String::new(),
             net_log: Vec::new(),
             login_tests: std::collections::HashMap::new(),
             login_tests_pending: std::collections::HashSet::new(),
+            wavelog_probe: None,
+            wavelog_retry_at: 0.0,
+            wavelog_refused: std::collections::HashSet::new(),
+            wavelog_sync: crate::app::persist::load_wavelog_sync(),
+            wavelog_sync_at: 0.0,
+            wavelog_sync_running: None,
+            wavelog_sync_tally: Default::default(),
+            wavelog_sync_status: None,
+            wavelog_sync_request: std::cell::Cell::new(None),
+            wavelog_resync_rx: None,
+            wavelog_resync: None,
+            wavelog_resync_answer: std::cell::Cell::new(None),
             adif_import_inbox: Arc::new(Mutex::new(None)),
             settings_import_inbox: Arc::new(Mutex::new(None)),
             settings_transfer_note: None,
@@ -1611,6 +2108,13 @@ impl SdroxideApp {
             relay_status: Default::default(),
             relay_edit: Default::default(),
             relay_seeded: false,
+            amp_status: Default::default(),
+            amp_edit: Default::default(),
+            amp_seeded: false,
+            show_amp: false,
+            amp_restored: false,
+            amp_save_at: None,
+            amp_meter: Default::default(),
             relay_devices: Vec::new(),
             rot_cfg_seeded: false,
             // Whatever this process is already on: the binary applies the
@@ -1637,6 +2141,8 @@ impl SdroxideApp {
             // was given a factory.
             can_add_radio: false,
             radio_tab_requests: Vec::new(),
+            clip_peers: false,
+            clip: None,
             radio_name_edit: None,
         }
     }
@@ -1659,10 +2165,7 @@ impl SdroxideApp {
         if focused {
             self.speech.announcer.reseed();
             if let Some(c) = &self.caps {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
-                    "sdroxide — {}",
-                    c.label
-                )));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Title(crate::window_title(&c.label)));
             }
         } else {
             // Losing the keyboard with a bound control held must release it:
@@ -1750,6 +2253,30 @@ impl SdroxideApp {
         self.state.rx[0].muted
     }
 
+    /// The shell's word on the clipboard: whether another radio is open, and
+    /// what the clipboard holds.
+    pub(crate) fn set_clip(&mut self, peers: bool, clip: Option<Clip>) {
+        self.clip_peers = peers;
+        self.clip = clip;
+    }
+
+    /// What a copy takes from here: the active VFO's dial, the main
+    /// receiver's mode and passband.
+    pub(crate) fn clip_load(&self) -> Clip {
+        let rx = &self.state.rx[0];
+        Clip { hz: self.state.active_freq_hz(), mode: rx.mode, lo: rx.filter_lo, hi: rx.filter_hi }
+    }
+
+    /// Paste the clipboard on this radio: the mode first (it brings that
+    /// mode's own settings and default passband), then the clipboard's
+    /// passband over it, then the dial, on whichever VFO is active here.
+    pub(crate) fn apply_clip(&mut self, c: Clip) {
+        use sdroxide_types::{Command, RxId};
+        self.ctrl.send(Command::SetMode { rx: RxId::Main, mode: c.mode });
+        self.ctrl.send(Command::SetFilter { rx: RxId::Main, lo: c.lo, hi: c.hi });
+        self.ctrl.send(Command::SetVfo { vfo: self.state.active_vfo, hz: c.hz });
+    }
+
     /// The tab strip's mute toggle: the same per-receiver mute the MUTE
     /// button sends, so muting from either place lights both — and the
     /// engine, which owns the state, remembers it across restarts.
@@ -1813,9 +2340,19 @@ impl SdroxideApp {
     /// Read from the shell's roster either way, so a radio of this machine's
     /// own and one at a station are answered the same: the shell is what knows
     /// which of the two this tab is, and it has already asked the station.
+    ///
+    /// Also `None` while the shell draws a row of tabs, which carry the rings
+    /// themselves: the switch then has one place, on the radio's tab. The
+    /// test is the shell's own for drawing the row (`MultiApp::strip_wanted`):
+    /// more than one radio that is not lent out. A one-radio session has no
+    /// row, and keeps the switch here.
+    // Why: HDZ 2026-11-04: "im Wildtyp sind die Ringe eigentlich gar nicht da
+    //      im Hauptpanel, so würde ich unseren Patch auch machen, die Ringe nur
+    //      oben in den Tabs".
     pub(crate) fn own_link_state(&self) -> Option<bool> {
         let chip = self.radio_roster.iter().find(|c| c.id == self.radio_id)?;
-        (chip.switchable && chip.attached_to.is_none()).then_some(chip.enabled)
+        let tabs_shown = self.radio_roster.iter().filter(|c| c.attached_to.is_none()).count() > 1;
+        (chip.switchable && chip.attached_to.is_none() && !tabs_shown).then_some(chip.enabled)
     }
 
     /// The other radios of the station this tab is connected to, and the
@@ -1947,6 +2484,13 @@ impl SdroxideApp {
         if self.retry_at.is_some() || !self.ctrl.can_reconnect() {
             return;
         }
+        // A certificate nothing vouches for is refused every time, and a tab
+        // redialling it every thirty seconds would only repaint the same
+        // refusal under the card that asks the operator about it.
+        if self.ctrl.untrusted_cert().is_some() {
+            self.cert_hold = true;
+            return;
+        }
         let stagger = 0.25 * f64::from(self.radio_id % 4);
         self.retry_at = Some(now + self.retry_backoff + stagger);
         // Charged here rather than when the attempt goes out, so the *next*
@@ -1962,12 +2506,16 @@ impl SdroxideApp {
         let now = crate::time::now_unix_f64();
         self.error = None;
         self.retry_at = None;
+        self.cert_hold = false;
         self.frame = None;
         self.wide_frame = None;
+        self.wide_grid = None;
+        self.wide_guide = None;
         // The new session starts on the engine's own spectrum config, not the
         // one the old session was told. Forgetting what was sent is what makes
         // this frame's debounce push it again.
         self.sent_cfg = None;
+        self.sent_uncovered = None;
         self.desired_cfg = None;
         if let Err(e) = self.ctrl.reconnect() {
             // Threw before the socket was even opened, so nothing is going to
@@ -1977,6 +2525,17 @@ impl SdroxideApp {
         }
     }
 
+    /// Trust the certificate this connection was refused for and dial again.
+    fn trust_cert_and_reconnect(&mut self, sha256: &str) {
+        if let Err(e) = self.ctrl.trust_cert(sha256) {
+            // Still trusted for this run, only not remembered: worth saying,
+            // not worth refusing to connect over.
+            tracing::warn!("trusted certificate could not be saved: {e}");
+        }
+        self.retry_backoff = RETRY_MIN_S;
+        self.reconnect_now();
+    }
+
     /// Redial if the wait is up. Returns whether one is still pending, so the
     /// shell knows to keep asking for frames.
     ///
@@ -1984,6 +2543,14 @@ impl SdroxideApp {
     /// are behind the one being looked at, and a radio nobody is looking at has
     /// to come back on its own — there is no button there to press.
     pub(crate) fn poll_reconnect(&mut self) -> bool {
+        // Held for a certificate that has since been trusted — on another tab
+        // of the same station, most likely, since this one's own button dials
+        // straight away. A station's tabs all meet the same certificate, and
+        // the operator should have to look at it once, not once per radio.
+        if self.cert_hold && self.ctrl.untrusted_cert().is_none() {
+            self.retry_backoff = RETRY_MIN_S;
+            self.reconnect_now();
+        }
         let Some(at) = self.retry_at else { return false };
         let now = crate::time::now_unix_f64();
         // `>=` and the step-backwards guard together: this is a wall clock, and
@@ -2015,8 +2582,38 @@ impl SdroxideApp {
     }
 
     pub(crate) fn open_radio_settings(&mut self) {
+        self.reseed_tci_form();
         self.show_settings = true;
         self.settings_tab = SettingsTab::Radio;
+    }
+
+    /// Open the Settings dialog on the Servers tab — where the radio picker of
+    /// the TCI server section lands the operator on another radio.
+    pub(crate) fn open_servers_settings(&mut self) {
+        self.reseed_tci_form();
+        self.show_settings = true;
+        self.settings_tab = SettingsTab::Servers;
+    }
+
+    /// Put the TCI server form back on the config this radio's engine last
+    /// announced, dropping what was typed and never applied.
+    /// Why: the form was seeded once per tab and kept every unapplied tick for
+    ///      good, so a radio reached through the picker showed Aktivieren for a
+    ///      server that was off, or off for one that was listening (Befund
+    ///      2026-11-16). Called where the dialog closes and where the shell
+    ///      opens it on another tab — that tab's closed-dialog pass may not
+    ///      have run, as it was not on screen.
+    pub(crate) fn reseed_tci_form(&mut self) {
+        if let Some(c) = &self.tci_srv_cfg {
+            self.tci_srv_edit = c.clone();
+        }
+    }
+
+    /// This radio's TCI server for the roster (see [`RadioChip::tci`]).
+    pub(crate) fn tci_brief(&self) -> Option<TciBrief> {
+        let cfg = self.tci_srv_cfg.as_ref()?;
+        let failed = self.tci_srv_status.as_ref().is_some_and(|s| !s.running && s.error.is_some());
+        Some(TciBrief { enabled: cfg.enabled, port: cfg.port, failed: cfg.enabled && failed })
     }
 
     /// Close the Settings dialog — the shell moves it to another tab when the
@@ -2076,6 +2673,20 @@ impl SdroxideApp {
         self.caps.as_ref().is_some_and(|c| c.is_transmit_capable())
     }
 
+    /// Whether the **station chrome** may offer a transmitter on this screen.
+    ///
+    /// Two separate questions, and both have to be asked. A radio that cannot
+    /// transmit (an SDR dongle, a public SDR, the ATS Mini) has no business
+    /// showing a PTT. So has a **mode that is receive-only by design**, whatever
+    /// the radio can do — WEFAX, NAVTEX, ADS-B, ACARS and the rest. The
+    /// strip asked only the first, so tuning to a weather fax put a PTT, a Drive
+    /// slider and a Tune chip on the screen on a broadcast frequency: a
+    /// transmitter that could be keyed with nothing to modulate, on a channel
+    /// where keying it is not allowed (issue #239).
+    pub(in crate::app) fn tx_chrome_ok(&self) -> bool {
+        tx_chrome_ok(self.tx_capable(), self.state.rx[0].mode)
+    }
+
     /// The CW tone being copied, in Hz — the cursor the CW panel moves and the
     /// pitch the engine keeps the passband centred on.
     ///
@@ -2113,36 +2724,36 @@ impl SdroxideApp {
         Some(match caps.driver.as_str() {
             "none" => return None,
             "cat" => "CAT".into(),
-            "hpsdr" => "HPSDR".into(),
+            "hpsdr" => tr!("app-hpsdr"),
             "tci" => "TCI".into(),
             "smartsdr" => "SmartSDR".into(),
             "pluto" => "PlutoSDR".into(),
-            "rtlsdr" => "RTL-SDR".into(),
+            "rtlsdr" => tr!("app-rtl-sdr"),
             // Named apart from the USB one: on a station with both, which tab
             // is the dongle on the mast is exactly what needs telling apart.
-            "rtltcp" => "RTL-SDR (rtl_tcp)".into(),
+            "rtltcp" => tr!("app-rtl-sdr-rtl-tcp"),
             // The two SpyServer interfaces are named apart for the same
             // reason: which tab is the low-bandwidth one is the thing an
             // operator running both needs to see at a glance.
             "spyserver" => "SpyServer".into(),
-            "spyserver-vfo" => "SpyServer (VFO)".into(),
+            "spyserver-vfo" => tr!("app-spyserver-vfo"),
             "rx888" => "RX-888".into(),
             // Distinct from the `"airspy"` arm below, which is SoapySDR's
             // driver for the R2 and Mini — a different radio entirely.
-            "airspyhf" => "Airspy HF+".into(),
-            "sdrplay" => "SDRplay".into(),
+            "airspyhf" => tr!("app-airspy-hf"),
+            "sdrplay" => tr!("app-sdrplay"),
             // One tab for the whole radio on an FDM-DUO: the USB receiver, the
             // CAT link and the transmit sound card.
-            "elad" => "ELAD".into(),
+            "elad" => tr!("app-elad"),
             // A SoapySDR device reports its Soapy driver name — the most
             // specific interface name there is. The common ones get their
             // proper spelling; the list is open-ended, so anything else is
             // capitalised as-is.
             "hackrf" => "HackRF".into(),
             "lime" => "LimeSDR".into(),
-            "airspy" => "Airspy".into(),
-            "sx" => "SXceiver".into(),
-            "uhd" => "USRP".into(),
+            "airspy" => tr!("app-airspy"),
+            "sx" => tr!("app-sxceiver"),
+            "uhd" => tr!("app-usrp"),
             other => {
                 let mut c = other.chars();
                 match c.next() {
@@ -2156,6 +2767,44 @@ impl SdroxideApp {
 
 #[cfg(test)]
 mod tests {
+
+    /// **A receive-only mode shows no transmitter**, whatever the radio can do.
+    ///
+    /// This is issue #239: tuned to a weather fax on 3855 kHz — a broadcast
+    /// frequency where keying is not allowed — the strip still offered a PTT, a
+    /// Drive slider and a Tune chip, because the gate asked only "can this radio
+    /// transmit?" and never "does this mode transmit at all?". The operator was
+    /// one click from keying a transmitter with nothing to modulate, on a
+    /// channel where the answer to that is never.
+    #[test]
+    fn a_receive_only_mode_has_no_transmitter_in_the_chrome() {
+        use sdroxide_types::Mode;
+        for mode in [Mode::Wefax, Mode::Navtex, Mode::Adsb, Mode::Acars] {
+            assert!(mode.is_rx_only(), "{mode:?} is not receive-only after all");
+            assert!(!tx_chrome_ok(true, mode), "{mode:?} would show a PTT");
+        }
+        assert!(tx_chrome_ok(true, Mode::Ft8), "a transmitting mode keeps its PTT");
+        assert!(tx_chrome_ok(true, Mode::Usb));
+        assert!(!tx_chrome_ok(false, Mode::Usb), "a receive-only radio has none either");
+    }
+
+    /// **The strip must ask the mode-aware question, not the radio one.**
+    ///
+    /// A scan rather than a behaviour test because the fault was not in a
+    /// function but in nine call sites that each asked the wrong half of the
+    /// question: one of them coming back is enough to put a PTT on a fax
+    /// channel again, and no unit test would notice.
+    #[test]
+    fn the_station_chrome_never_asks_the_mode_blind_question() {
+        for file in ["top_bar.rs"] {
+            let path = format!("{}/src/app/{file}", env!("CARGO_MANIFEST_DIR"));
+            let src = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+            assert!(
+                !src.contains("self.tx_capable()"),
+                "{file} gates transmitter chrome on the radio alone — use tx_chrome_ok()"
+            );
+        }
+    }
     use super::*;
 
     /// Press a chip drawn inside a `Ui` that is enabled or not, and report

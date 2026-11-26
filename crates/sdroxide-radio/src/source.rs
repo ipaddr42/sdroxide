@@ -4,7 +4,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use crate::{Complex32, Result};
-use sdroxide_types::{Mode, Vfo};
+use sdroxide_types::{AgcMode, Mode, Vfo};
 
 /// Corner frequency of the front-end DC blocker. Low enough to be invisible at
 /// any device rate (10 ppm of a 2 Msps span), high enough to settle in ~8 ms.
@@ -126,6 +126,17 @@ pub enum ControlUpdate {
 /// default for anyone running a frequency converter. Add the forward at the
 /// same time.
 pub trait IqSource: Send {
+    /// Select a mode-dependent receive path. `Some` reports whether the
+    /// resulting stream is demodulated audio; `None` leaves capabilities alone.
+    fn prepare_receive_mode(&mut self, _mode: Mode) -> Result<Option<bool>> {
+        Ok(None)
+    }
+
+    /// Hardware-specific reason a modulation mode cannot be received.
+    fn mode_unavailable(&self, _mode: Mode) -> Option<&'static str> {
+        None
+    }
+
     fn sample_rate(&self) -> f64;
     fn center_hz(&self) -> f64;
     fn set_center_hz(&mut self, hz: f64) -> Result<()>;
@@ -171,8 +182,40 @@ pub trait IqSource: Send {
         self.read(buf)
     }
 
+    /// How many [`Self::read_available`] calls a full-duplex over may make per
+    /// transmit tick, each only for samples already waiting.
+    ///
+    /// One block a tick is 16384 samples every 10 ms, a 1.64 Msps ceiling. A
+    /// source that streams faster than that through an over, and drops what
+    /// its own ring cannot hold, says so here. Default 1: one block a tick is
+    /// what every other full-duplex source has been run and tested with, and on
+    /// SoapySX a transmit block that goes out late is heard as chirps, so a
+    /// source keeps the tick's receive work to that unless it needs more.
+    fn full_duplex_reads_per_tick(&self) -> usize {
+        1
+    }
+
     /// Human-readable description for logs/UI.
     fn describe(&self) -> String;
+
+    /// Where a recording being played back is, or `None` for every source
+    /// that is a radio. The engine reads this to know a playback is running at
+    /// all.
+    fn playback_status(&self) -> Option<sdroxide_types::PlaybackStatus> {
+        None
+    }
+
+    /// Whether an audio-mode source carries a second ear in `im` for the
+    /// speaker — a stereo recording being played back. Default: no, `im` is
+    /// nothing a speaker should hear.
+    fn audio_stereo(&self) -> bool {
+        false
+    }
+
+    /// Pause, seek or loop a playback. Default: nothing to steer.
+    fn playback_control(&mut self, _cmd: &sdroxide_types::PlaybackCommand) -> Result<()> {
+        Ok(())
+    }
 
     // Hardware controls — meaningful only for real devices; default no-ops.
     fn set_gain_element(&mut self, _name: &str, _db: f64) -> Result<()> {
@@ -245,6 +288,9 @@ pub trait IqSource: Send {
     fn set_rig_power(&mut self, _on: bool) -> Result<()> {
         Ok(())
     }
+    /// Put the radio's own power setting on one of its numbered steps — the
+    /// ELAD FDM-DUO's menu 34, by its `TP` parameter. A no-op everywhere else.
+    fn set_power_step(&mut self, _code: u8) {}
     /// Whether [`Self::set_rig_power`] reaches this radio, for
     /// `DeviceCaps::commands_rig_power`.
     fn commands_rig_power(&self) -> bool {
@@ -281,6 +327,25 @@ pub trait IqSource: Send {
     /// Not an assertion: what comes back is adopted. Free on a front end with
     /// nothing to ask.
     fn reread_rx_antenna(&mut self) {}
+    /// Whether this radio has a built-in antenna tuner sdroxide can drive, and
+    /// what it is doing.
+    ///
+    /// `None` — the default — where it has none, or has not said yet. `Some`
+    /// becomes `DeviceCaps::has_atu` and `RadioState::atu`, the same way
+    /// [`Self::rx_antenna`] becomes its pair. Asked on every pass of the engine
+    /// loop, so it must not allocate or block.
+    fn atu(&self) -> Option<sdroxide_types::AtuState> {
+        None
+    }
+    /// Start a tune. The radio keys its own carrier for it; sdroxide transmits
+    /// nothing.
+    fn atu_tune(&mut self) -> Result<()> {
+        Ok(())
+    }
+    /// Take the tuner out of circuit.
+    fn atu_bypass(&mut self) -> Result<()> {
+        Ok(())
+    }
     /// Whether the receive port is the source's own to decide, so a remembered
     /// one must not be restored over the top of it.
     ///
@@ -357,6 +422,17 @@ pub trait IqSource: Send {
     fn current_tx_antenna(&self) -> String {
         String::new()
     }
+    /// Switch the radio's onboard power amplifier, on a board that has one to
+    /// switch (the Hermes-Lite 2). Returns whether this source has such a
+    /// switch, so the engine only remembers the setting for a radio it applies
+    /// to.
+    fn set_pa_enable(&mut self, _on: bool) -> bool {
+        false
+    }
+    /// Whether the onboard PA is on, or `None` on a source with no such switch.
+    fn pa_enable(&self) -> Option<bool> {
+        None
+    }
     /// Set the TX drive as a `0..1` fraction on rigs that modulate their own
     /// audio (CAT/TCI), which command output power directly rather than scaling
     /// the transmitted samples. No-op for IQ sources (they apply drive in the
@@ -372,6 +448,14 @@ pub trait IqSource: Send {
     /// leaves the transverter's band (issue #278).
     fn tx_drive_ceiling(&self) -> Option<f32> {
         None
+    }
+    /// Whether the station wants the radio's low-power transverter port in use
+    /// on the band the dial is in — a Transverters row that says so. The engine
+    /// follows it between overs on a radio that has such a port (an ELAD
+    /// FDM-DUO's `TT`), and only on a change, so a port the operator set by
+    /// hand on a band no row covers is left alone.
+    fn transverter_port(&self) -> bool {
+        false
     }
     /// Tell the source where the *dial* is, when that is not where the hardware
     /// is tuned.
@@ -432,6 +516,16 @@ pub trait IqSource: Send {
     fn pa_temp_c(&mut self) -> Option<f32> {
         None
     }
+    /// What a full-scale converter sample arrives as in the samples this source
+    /// delivers, for the engine's overload meter (`Meters::adc_clip`).
+    ///
+    /// 1.0 for nearly every backend, whose samples are the converter's own
+    /// scaled to ±1. A backend that multiplies its samples by a calibration
+    /// factor says so here, or the meter judges its headroom against the wrong
+    /// rail. Default: 1.0.
+    fn sample_full_scale(&self) -> f32 {
+        1.0
+    }
     /// The front end's own converter-overflow flag, where the radio reports one.
     ///
     /// Not the same claim as `Meters::adc_clip`, which is measured on this side
@@ -447,6 +541,19 @@ pub trait IqSource: Send {
     /// Default: none.
     fn adc_overload(&mut self) -> Option<bool> {
         None
+    }
+
+    /// Whether a gain this source reports in [`Self::current_gains`] has moved
+    /// by itself since the last time this was asked — an automatic front-end
+    /// loop stepping a stage the operator also has a rail for. The engine asks
+    /// on every pass and republishes the gains on a yes, so the rail follows
+    /// the loop instead of showing where it was last put by hand.
+    ///
+    /// Asked for rather than polled by comparing: the comparison would build
+    /// the whole gain list several hundred times a second to learn, nearly
+    /// always, that nothing happened. Default: never.
+    fn rx_gains_moved(&mut self) -> bool {
+        false
     }
     /// What this radio's adaptive-predistortion loop is doing, where it runs
     /// one — see [`sdroxide_types::PsMeter`].
@@ -610,6 +717,27 @@ pub trait IqSource: Send {
         false
     }
 
+    /// Whether the engine may centre the I/Q on a dial that has come to rest
+    /// (see `Engine::recentre_after_dwell`).
+    ///
+    /// True on receivers with a centre of their own — a KiwiSDR's 12 kHz
+    /// window moved by a line to the server, an RX-888's downconverter, the
+    /// LO of an RTL-SDR, an SDRplay, an Airspy … — where one retune per
+    /// resting place is the price of hearing a station tuned near the edge
+    /// in the middle of the window. Never acted on where the centre *is* the
+    /// dial ([`Self::center_is_dial`]): that would turn a transceiver's own
+    /// frequency.
+    ///
+    /// Asked once per pass of the engine loop, so it has to be cheap.
+    /// Default: false.
+    // Why: opt-in rather than a list of drivers in the engine: the source is
+    //      the one that knows what a retune costs it.
+    // Why: HDZ 2026-11-10: "das gleiche Verhalten braucht es auch beim RX-888
+    //      … für eigentlich alle Receiver, die ein Panoramafenster haben".
+    fn recentre_on_dwell(&self) -> bool {
+        false
+    }
+
     /// Where a transceiver's I/Q lands when the radio is in CW: on the
     /// frequency its VFO displays (true), or a sidetone pitch below it (false).
     ///
@@ -678,6 +806,29 @@ pub trait IqSource: Send {
     /// Default: no-op — an SDR's filter is the engine's own, applied to IQ it
     /// has all of.
     fn set_control_filter(&mut self, _mode: Mode, _lo_hz: f64, _hi_hz: f64) {}
+
+    /// Command the rig's own AGC to the setting the operator picked here.
+    ///
+    /// The same case as [`Self::set_control_filter`]: on demodulated audio the
+    /// rig's AGC has already levelled what arrives, so the engine's AGC behind
+    /// it has almost nothing left to do and its button changes nothing that
+    /// can be heard. A family with no way to say a particular setting — Icom
+    /// has no plain AGC OFF — leaves the radio where it was.
+    ///
+    /// Default: no-op.
+    fn set_control_agc(&mut self, _agc: AgcMode) {}
+
+    /// Whether [`Self::set_control_agc`] reaches the radio at all.
+    ///
+    /// Every rig that answers true takes Slow, Med and Fast but has no way to
+    /// be told Off, so while the radio is the one demodulating the engine
+    /// stops offering Off (`DeviceCaps::agc_off_unavailable`) rather than
+    /// show a setting the audio never hears.
+    ///
+    /// Default: false.
+    fn commands_agc(&self) -> bool {
+        false
+    }
 
     /// The receive offset (RIT) this front end has to carry itself, in Hz —
     /// zero when RIT is off.
@@ -962,6 +1113,7 @@ impl ConvertedSource {
                 rx_offset_hz: offset_hz,
                 tx_offset_hz,
                 tx_drive: None,
+                rf_out: false,
             }),
         )
     }
@@ -974,6 +1126,23 @@ impl ConvertedSource {
         // I.F. has to say so, or the radio comes up on 28 MHz having been
         // opened for 144.
         let step = plan.step_from_hardware(inner.center_hz());
+        Self::with_step(inner, plan, step)
+    }
+
+    /// Open using the dial requested by the caller, which disambiguates
+    /// transverters that share an intermediate frequency.
+    pub fn with_plan_at_dial(inner: Box<dyn IqSource>, plan: ConverterPlan, dial_hz: f64) -> Self {
+        let step = plan.step_for(dial_hz);
+        Self::with_step(inner, plan, step)
+    }
+
+    fn with_step(mut inner: Box<dyn IqSource>, plan: ConverterPlan, step: ConverterStep) -> Self {
+        // The band decoder follows the dial too, and until a retune it would
+        // otherwise be left on the I.F. (#444).
+        if !step.is_identity() {
+            let dial = inner.center_hz() - step.rx_offset_hz;
+            inner.set_dial_hz(dial);
+        }
         ConvertedSource { inner, plan, step }
     }
 
@@ -1010,6 +1179,10 @@ pub struct ConverterStep {
     /// A ceiling on transmit drive while this step is selected, 0.0–1.0.
     /// `None` is no ceiling — the radio's own bands.
     pub tx_drive: Option<f32>,
+    /// Whether the radio sends its transmit out of a low-power transverter
+    /// port while this step is selected — the ELAD FDM-DUO's 0 dBm RF OUT
+    /// (`TT1`). See [`IqSource::transverter_port`].
+    pub rf_out: bool,
 }
 
 impl ConverterStep {
@@ -1019,6 +1192,7 @@ impl ConverterStep {
         self.rx_offset_hz == 0.0
             && self.tx_offset_hz == Some(0.0)
             && self.tx_drive.is_none()
+            && !self.rf_out
             && self.band.is_none()
     }
 
@@ -1335,12 +1509,22 @@ impl IqSource for ConvertedSource {
         self.step.tx_drive
     }
 
+    fn transverter_port(&self) -> bool {
+        self.step.rf_out
+    }
+
     fn describe(&self) -> String {
         let boxes = self.plan.steps().len();
         if boxes > 1 {
             return format!("{} ({boxes} converters)", self.inner.describe());
         }
         format!("{} (+{:.6} MHz converter)", self.inner.describe(), self.step.rx_offset_hz / 1e6)
+    }
+
+    /// A converter moves where the hardware sits, not what a retune costs it:
+    /// the answer is the hardware's.
+    fn recentre_on_dwell(&self) -> bool {
+        self.inner.recentre_on_dwell()
     }
 
     fn wide_spectrum_db(&mut self, out: &mut Vec<f32>) -> Option<(f64, f64)> {
@@ -1368,6 +1552,14 @@ impl IqSource for ConvertedSource {
     }
 
     // --- forwarded verbatim -------------------------------------------------
+
+    fn prepare_receive_mode(&mut self, mode: Mode) -> Result<Option<bool>> {
+        self.inner.prepare_receive_mode(mode)
+    }
+
+    fn mode_unavailable(&self, mode: Mode) -> Option<&'static str> {
+        self.inner.mode_unavailable(mode)
+    }
 
     fn sample_rate(&self) -> f64 {
         self.inner.sample_rate()
@@ -1409,6 +1601,10 @@ impl IqSource for ConvertedSource {
         self.inner.read_available(buf)
     }
 
+    fn full_duplex_reads_per_tick(&self) -> usize {
+        self.inner.full_duplex_reads_per_tick()
+    }
+
     fn set_gain_element(&mut self, name: &str, db: f64) -> Result<()> {
         self.inner.set_gain_element(name, db)
     }
@@ -1440,6 +1636,9 @@ impl IqSource for ConvertedSource {
     fn set_rig_power(&mut self, on: bool) -> Result<()> {
         self.inner.set_rig_power(on)
     }
+    fn set_power_step(&mut self, code: u8) {
+        self.inner.set_power_step(code)
+    }
     fn commands_rig_power(&self) -> bool {
         self.inner.commands_rig_power()
     }
@@ -1451,6 +1650,17 @@ impl IqSource for ConvertedSource {
     }
     fn reread_rx_antenna(&mut self) {
         self.inner.reread_rx_antenna();
+    }
+    /// The tuner sits between the radio and its aerial, behind any converter
+    /// on the receive side, so it is the inner radio's.
+    fn atu(&self) -> Option<sdroxide_types::AtuState> {
+        self.inner.atu()
+    }
+    fn atu_tune(&mut self) -> Result<()> {
+        self.inner.atu_tune()
+    }
+    fn atu_bypass(&mut self) -> Result<()> {
+        self.inner.atu_bypass()
     }
 
     fn owns_rx_antenna(&self) -> bool {
@@ -1516,6 +1726,14 @@ impl IqSource for ConvertedSource {
         self.inner.current_tx_antenna()
     }
 
+    fn set_pa_enable(&mut self, on: bool) -> bool {
+        self.inner.set_pa_enable(on)
+    }
+
+    fn pa_enable(&self) -> Option<bool> {
+        self.inner.pa_enable()
+    }
+
     fn set_tx_drive(&mut self, frac: f64) {
         self.inner.set_tx_drive(frac);
     }
@@ -1543,6 +1761,12 @@ impl IqSource for ConvertedSource {
     }
     fn adc_overload(&mut self) -> Option<bool> {
         self.inner.adc_overload()
+    }
+    fn rx_gains_moved(&mut self) -> bool {
+        self.inner.rx_gains_moved()
+    }
+    fn sample_full_scale(&self) -> f32 {
+        self.inner.sample_full_scale()
     }
     fn puresignal(&mut self) -> Option<sdroxide_types::PsMeter> {
         self.inner.puresignal()
@@ -1594,6 +1818,14 @@ impl IqSource for ConvertedSource {
     /// move.
     fn set_control_filter(&mut self, mode: Mode, lo_hz: f64, hi_hz: f64) {
         self.inner.set_control_filter(mode, lo_hz, hi_hz);
+    }
+
+    fn set_control_agc(&mut self, agc: AgcMode) {
+        self.inner.set_control_agc(agc);
+    }
+
+    fn commands_agc(&self) -> bool {
+        self.inner.commands_agc()
     }
 
     /// Relative (an offset from the dial), so untouched.
@@ -1674,18 +1906,18 @@ impl IqSource for ConvertedSource {
 }
 
 /// Paces reads so a non-hardware source delivers samples in real time.
-struct Throttle {
+pub(crate) struct Throttle {
     start: Instant,
     emitted: u64,
     rate: f64,
 }
 
 impl Throttle {
-    fn new(rate: f64) -> Self {
+    pub(crate) fn new(rate: f64) -> Self {
         Throttle { start: Instant::now(), emitted: 0, rate }
     }
 
-    fn pace(&mut self, n: usize) {
+    pub(crate) fn pace(&mut self, n: usize) {
         self.emitted += n as u64;
         let due = self.start + Duration::from_secs_f64(self.emitted as f64 / self.rate);
         let now = Instant::now();

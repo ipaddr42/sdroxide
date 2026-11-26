@@ -21,9 +21,14 @@ use crate::{SessionTx, Shared, Station};
 /// `/ws` — the station's first radio, which is the whole of what a station
 /// with one radio has. Every client that predates the roster arrives here, so
 /// this address must never mean anything else.
-pub async fn ws_route(State(station): State<Arc<Station>>, upgrade: WebSocketUpgrade) -> Response {
+pub async fn ws_route(
+    State(station): State<Arc<Station>>,
+    headers: axum::http::HeaderMap,
+    upgrade: WebSocketUpgrade,
+) -> Response {
     let shared = station.first();
-    upgrade.on_upgrade(|socket| session(socket, shared, station))
+    let signed = crate::session_cookie::from_headers(&headers, &station.auth);
+    upgrade.on_upgrade(move |socket| session(socket, shared, station, signed))
 }
 
 /// `/ws/<id>` — one named radio out of the station's roster. Unknown ids are
@@ -32,10 +37,12 @@ pub async fn ws_route(State(station): State<Arc<Station>>, upgrade: WebSocketUpg
 pub async fn ws_route_for(
     State(station): State<Arc<Station>>,
     Path(id): Path<u32>,
+    headers: axum::http::HeaderMap,
     upgrade: WebSocketUpgrade,
 ) -> Response {
+    let signed = crate::session_cookie::from_headers(&headers, &station.auth);
     match station.radio(id) {
-        Some(shared) => upgrade.on_upgrade(|socket| session(socket, shared, station)),
+        Some(shared) => upgrade.on_upgrade(move |socket| session(socket, shared, station, signed)),
         None => {
             let known: Vec<String> = station.list().iter().map(|r| r.id.to_string()).collect();
             (
@@ -51,12 +58,17 @@ fn msg(m: &ServerMsg) -> Message {
     Message::Binary(encode(m).expect("encode").into())
 }
 
-async fn session(mut socket: WebSocket, shared: Arc<Shared>, station: Arc<Station>) {
+async fn session(
+    mut socket: WebSocket,
+    shared: Arc<Shared>,
+    station: Arc<Station>,
+    signed: Option<String>,
+) {
     // Hello and the sign-in first, and only then the single-client slot. The
     // order matters: claiming the slot before knowing who this is would let
     // anyone who can open a socket lock the operator out of their own radio
     // without ever proving they may touch it.
-    let Some(audio_caps) = handshake(&mut socket, &shared).await else {
+    let Some(audio_caps) = handshake(&mut socket, &shared, signed).await else {
         let _ = socket.close().await;
         return;
     };
@@ -88,7 +100,11 @@ async fn session(mut socket: WebSocket, shared: Arc<Shared>, station: Arc<Statio
 /// The version check comes first so a client on the wrong protocol is told
 /// exactly that, rather than being asked to sign in to a server it could not
 /// have talked to anyway.
-async fn handshake(socket: &mut WebSocket, shared: &Arc<Shared>) -> Option<AudioCaps> {
+async fn handshake(
+    socket: &mut WebSocket,
+    shared: &Arc<Shared>,
+    signed: Option<String>,
+) -> Option<AudioCaps> {
     // --- Hello (5 s budget) -------------------------------------------
     let hello = tokio::time::timeout(Duration::from_secs(5), socket.recv()).await;
     let audio_caps = match hello {
@@ -123,6 +139,7 @@ async fn handshake(socket: &mut WebSocket, shared: &Arc<Shared>) -> Option<Audio
                 _ => None,
             },
         },
+        signed.is_some(),
     )
     .await;
     signed_in.then_some(audio_caps)
@@ -182,13 +199,16 @@ async fn run_session(
         radio,
         rds,
         ism_reports,
+        tci_spots,
         ism_status,
         adsb_status,
         vdl2_status,
         ais_status,
+        sonde_status,
         drm,
         hd,
         relay,
+        amp,
         profiles,
     ) = {
         let latest = shared.latest.lock().unwrap();
@@ -208,13 +228,16 @@ async fn run_session(
             latest.radio.clone(),
             latest.rds.clone(),
             latest.ism_reports.clone(),
+            latest.tci_spots.clone(),
             latest.ism_status.clone(),
             latest.adsb_status.clone(),
             latest.vdl2_status.clone(),
             latest.ais_status.clone(),
+            latest.sonde_status.clone(),
             latest.drm.clone(),
             latest.hd.clone(),
             latest.relay.clone(),
+            latest.amp.clone(),
             latest.profiles.clone(),
         )
     };
@@ -269,6 +292,10 @@ async fn run_session(
     if !ism_reports.is_empty() {
         let _ = socket.send(msg(&ServerMsg::IsmReports(ism_reports))).await;
     }
+    // The labels TCI clients placed, for the same reason.
+    if !tci_spots.is_empty() {
+        let _ = socket.send(msg(&ServerMsg::TciSpots(tci_spots))).await;
+    }
     // The aircraft table, for the same reason: what is overhead is a condition.
     if let Some(st) = adsb_status {
         let _ = socket.send(msg(&ServerMsg::AdsbStatus(st))).await;
@@ -283,6 +310,11 @@ async fn run_session(
     // front of a blank chart long enough to conclude the decoder was broken.
     if let Some(st) = ais_status {
         let _ = socket.send(msg(&ServerMsg::AisStatus(st))).await;
+    }
+    // ...and the radiosondes heard, with their tracks: a sonde that has landed
+    // sends nothing more, so a client attaching later would never see it.
+    if let Some(st) = sonde_status {
+        let _ = socket.send(msg(&ServerMsg::SondeStatus(st))).await;
     }
     // And the transmit-image presets, for the same reason. The received
     // galleries are not replayed: a panel lists its store when it opens, which
@@ -316,6 +348,9 @@ async fn run_session(
     if let Some(r) = relay {
         let _ = socket.send(msg(&ServerMsg::RelayStatus(r))).await;
     }
+    if let Some(a) = amp {
+        let _ = socket.send(msg(&ServerMsg::AmpStatus(a))).await;
+    }
     // A standing condition rather than an event: whoever attaches next has to
     // know the radio is refusing tunes or reconnecting, not just whoever
     // happened to be connected when it started.
@@ -326,12 +361,18 @@ async fn run_session(
 
     // --- register lanes -----------------------------------------------
     let (rel_tx, mut rel_rx) = mpsc::channel::<ServerMsg>(256);
-    let (aud_tx, mut aud_rx) = mpsc::channel::<ServerMsg>(8);
+    let (aud_tx, mut aud_rx) = mpsc::channel::<ServerMsg>(crate::AUDIO_LANE_DEPTH);
     *shared.session.lock().unwrap() = Some(SessionTx { reliable: rel_tx, audio: aud_tx, rx_codec });
 
     let (mut ws_tx, mut ws_rx) = futures_util::StreamExt::split(socket);
 
-    // Sender: reliable first, then audio, then latest spectrum.
+    // Sender: audio first, then reliable, then latest spectrum.
+    //
+    // Audio leads because it is the only lane that cannot wait: it is 50
+    // small packets a second at most, so it cannot starve the others, while a
+    // burst on the reliable lane (up to 256 queued messages on connect or after
+    // a decode run) used to be written out ahead of it and overflowed the
+    // audio lane meanwhile -- holes in the sound with nothing wrong on the wire.
     let mut spectrum_rx = shared.spectrum_rx.clone();
     let mut wide_rx = shared.wide_spectrum_rx.clone();
     let sender = async {
@@ -340,11 +381,23 @@ async fn run_session(
         loop {
             tokio::select! {
                 biased;
-                m = rel_rx.recv() => {
-                    let Some(m) = m else { break };
+                m = aud_rx.recv() => {
+                    let Some(m) = m else {
+                        // Both lanes close together, when the session handle
+                        // is dropped (a radio closed from a client does that
+                        // right after queueing the roster that tells this one
+                        // it is gone). This branch is polled first, so without
+                        // this it would end the loop with that message still
+                        // sitting in the reliable lane, and the client would
+                        // never hear why it was let go.
+                        while let Ok(m) = rel_rx.try_recv() {
+                            if ws_tx.send(msg(&m)).await.is_err() { break; }
+                        }
+                        break;
+                    };
                     if ws_tx.send(msg(&m)).await.is_err() { break; }
                 }
-                m = aud_rx.recv() => {
+                m = rel_rx.recv() => {
                     let Some(m) = m else { break };
                     if ws_tx.send(msg(&m)).await.is_err() { break; }
                 }

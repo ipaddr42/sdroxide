@@ -955,14 +955,20 @@ pub enum TrUsdxAudio {
     /// speaker/mic jack. Control still goes over the serial port, and the rig
     /// is polled and behaves as any other CAT rig.
     SoundCard,
+    /// The same as OneCable, but mutes the radio's speaker when in use.
+    /// Appended after `SoundCard`, not beside `OneCable`: postcard encodes the
+    /// variant by index, and an insert would renumber `SoundCard` on the wire.
+    OneCableMute,
 }
 
 impl TrUsdxAudio {
-    pub const ALL: [TrUsdxAudio; 2] = [TrUsdxAudio::OneCable, TrUsdxAudio::SoundCard];
+    pub const ALL: [TrUsdxAudio; 3] =
+        [TrUsdxAudio::OneCable, TrUsdxAudio::OneCableMute, TrUsdxAudio::SoundCard];
 
     pub fn label(self) -> &'static str {
         match self {
             TrUsdxAudio::OneCable => "One cable (audio in the CAT stream)",
+            TrUsdxAudio::OneCableMute => "One cable (audio in the CAT stream), mute speaker",
             TrUsdxAudio::SoundCard => "USB sound card (3.5 mm jack)",
         }
     }
@@ -970,7 +976,12 @@ impl TrUsdxAudio {
     /// Whether this mode carries the audio in the CAT link, which the serial
     /// thread and the source both branch on.
     pub fn streams_audio(self) -> bool {
-        self == TrUsdxAudio::OneCable
+        matches!(self, TrUsdxAudio::OneCable | TrUsdxAudio::OneCableMute)
+    }
+
+    /// Whether this mode should mute the radio speaker when using the CAT link.
+    pub fn mutes_speaker(self) -> bool {
+        matches!(self, TrUsdxAudio::OneCableMute)
     }
 }
 
@@ -1028,6 +1039,20 @@ pub struct CatConfig {
     /// deserialise costs.
     #[serde(default)]
     pub elad_tx_input: EladTxInput,
+    /// The ELAD FDM-DUO's menu 34 `TX POWER` setting, as its `TP` parameter:
+    /// 0 to 8 for 0.3, 0.5, 1.0, 1.2, 1.5, 2.0, 3.0, 4.0 and 5.0 W, 9 for MAX.
+    /// Sent each time the port opens, and chosen with the 1W / 3W / 5W / MAX
+    /// buttons beside Drive. MAX for a config written before this existed,
+    /// which is what was always sent until then.
+    #[serde(default = "default_elad_tx_power")]
+    pub elad_tx_power: u8,
+    /// Mute receive audio for an over keyed at an ELAD FDM-DUO itself — its
+    /// microphone PTT, a foot switch, another program — which sdroxide learns
+    /// of by asking the radio (`IF;`). Off, the receiver plays the station's
+    /// own signal through the speakers. On by default; serial CAT only. Read
+    /// live (the MIC A chip right of REC is lit when this is off).
+    #[serde(default = "default_true_elad")]
+    pub elad_mute_on_radio_ptt: bool,
     pub format: SoundFormat,
     /// Conjugate the sound card's I/Q, mirroring the panadapter about the
     /// tuned frequency. Only read for [`SoundFormat::Iq`]: demod audio is real
@@ -1277,6 +1302,15 @@ fn default_rigctld_addr() -> String {
     "127.0.0.1:4532".to_string()
 }
 
+fn default_true_elad() -> bool {
+    true
+}
+
+/// Menu 34 at MAX — see [`CatConfig::elad_tx_power`].
+pub fn default_elad_tx_power() -> u8 {
+    9
+}
+
 /// Where an flrig serves XML-RPC unless told otherwise — its own default port,
 /// on this machine.
 fn default_flrig_addr() -> String {
@@ -1299,6 +1333,8 @@ impl Default for CatConfig {
             flrig_addr: default_flrig_addr(),
             kenwood_send: KenwoodSend::default(),
             elad_tx_input: EladTxInput::default(),
+            elad_tx_power: default_elad_tx_power(),
+            elad_mute_on_radio_ptt: true,
             format: SoundFormat::default(),
             invert_spectrum: false,
             iq_offset_hz: 0.0,
@@ -2554,6 +2590,11 @@ impl RtlSdrConfig {
     /// without depending on the native backend crate — same reason as
     /// [`HpsdrConfig::LNA_GAIN_ELEMENT`].
     pub const TUNER_GAIN_ELEMENT: &'static str = "TUNER";
+    /// The R82xx's three stages one by one — LNA, mixer, and the IF VGA —
+    /// each on its own 16-step ladder, beside the combined `TUNER` ladder
+    /// that walks LNA and mixer together.
+    pub const LNA_GAIN_ELEMENT: &'static str = "LNA";
+    pub const MIX_GAIN_ELEMENT: &'static str = "MIX";
     pub const IF_GAIN_ELEMENT: &'static str = "IF";
     /// Pseudo-elements carrying settings that are not gains at all.
     ///
@@ -3254,6 +3295,8 @@ impl Rx888Config {
     /// `sdroxide-rx888` so the wasm-safe settings UI can address them without
     /// depending on the native backend crate.
     pub const VGA_ELEMENT: &'static str = "VGA";
+    /// The AD8370's gain range: 0 either (the driver's pick), 1 low, 2 high.
+    pub const VGA_RANGE_ELEMENT: &'static str = "VGARANGE";
     pub const ATT_ELEMENT: &'static str = "ATT";
     pub const DITHER_ELEMENT: &'static str = "DITHER";
     pub const BIAS_TEE_ELEMENT: &'static str = "BIASTEE";
@@ -3261,6 +3304,22 @@ impl Rx888Config {
     pub const TUNER_GAIN_ELEMENT: &'static str = "TUNER";
     pub const TUNER_AGC_ELEMENT: &'static str = "TUNERAGC";
     pub const BIAS_TEE_VHF_ELEMENT: &'static str = "BIASTEEVHF";
+    /// Which front end the receiver is on, reported beside the gains and never
+    /// set: 1 while the R828D tuner feeds the ADC (VHF), 0 on the direct HF
+    /// path. The two front ends answer to different gain stages — ATT and VGA
+    /// are held on VHF, the tuner gain does nothing on HF — so a control panel
+    /// that shows the stages has to know which set is in force, and the
+    /// automatic crossover moves it with the dial.
+    // Why: HDZ 2026-11-15: „wenn der Modus umschaltet, dann muss ein anderer
+    //      Regler ins Bedienpanel“
+    pub const VHF_ELEMENT: &'static str = "VHF";
+
+    /// The front end a source's reported gains say it is on: `Some(true)` on
+    /// VHF, `Some(false)` on HF, `None` where nothing says (a receiver that
+    /// has not reported yet, or a server too old to report it).
+    pub fn on_vhf(gains: &[(String, f64)]) -> Option<bool> {
+        gains.iter().find(|(n, _)| n == Self::VHF_ELEMENT).map(|(_, v)| *v >= 0.5)
+    }
 
     /// Top of the R828D's 29-step gain ladder — the same figure the RTL-SDR
     /// publishes, because it is the same table in the same chip family.
@@ -3538,6 +3597,11 @@ pub struct EladConfig {
     /// which is the wider view and the worse one for strong out-of-band
     /// signals.
     pub preselector: bool,
+    /// Keep receiving through an over sdroxide keyed (TUNE, PTT, the digital
+    /// modes), so the station's own signal is heard on the speakers as the
+    /// receiver picks it up. Off by default: receive is paused for an over.
+    /// Taken at each key-down (the DIG A chip under the TX power buttons).
+    pub hear_own_tx: bool,
 }
 
 impl Default for EladConfig {
@@ -3547,6 +3611,7 @@ impl Default for EladConfig {
             sample_rate_hz: ELAD_DEFAULT_RATE_HZ,
             attenuator: false,
             preselector: true,
+            hear_own_tx: false,
         }
     }
 }
@@ -5309,6 +5374,18 @@ impl PlutoPtt {
     }
 }
 
+/// The Pluto's second receive chain, and what is done with it.
+///
+/// The same block a LimeSDR's second chain uses ([`LimeAuxConfig`]), because it
+/// is the same idea on the same kind of part: two receive chains on one
+/// synthesiser and one clock, so the second hears the same span at the same
+/// instant as the first. The DSP behind it — the adaptive combiner and the
+/// predistortion loop — is shared too, and so are its controls.
+///
+/// [`LimeAuxConfig::antenna`] is not used on a Pluto: the AD9361 selects one
+/// receive port for both chains.
+pub type PlutoAuxConfig = LimeAuxConfig;
+
 /// ADALM-Pluto (PlutoSDR) backend configuration.
 ///
 /// The device is reached over the network — which the USB cable already
@@ -5387,6 +5464,16 @@ pub struct PlutoConfig {
     /// whole time in FDD, so nothing would ever toggle.
     #[serde(default)]
     pub ptt_gpo: PlutoPtt,
+    /// The second receive chain on a 2R2T firmware, used by this radio as a
+    /// second aerial (diversity) or as transmit feedback (PureSignal) rather
+    /// than by a radio tab of its own (issue #525).
+    ///
+    /// Only honoured on the RX1 radio — it owns the transmitter and the chain
+    /// being borrowed is RX2. While it is on, RX2 is not free for another tab.
+    /// PureSignal also needs [`Self::full_duplex`]: the coupler is only heard
+    /// if receive keeps running through the over.
+    #[serde(default)]
+    pub aux: PlutoAuxConfig,
 }
 
 impl Default for PlutoConfig {
@@ -5410,6 +5497,7 @@ impl Default for PlutoConfig {
             full_duplex: false,
             duplex: PlutoDuplex::default(),
             ptt_gpo: PlutoPtt::default(),
+            aux: PlutoAuxConfig::default(),
         }
     }
 }
@@ -5431,6 +5519,19 @@ impl PlutoConfig {
     /// renders them as sliders — the Pluto settings panel drives them directly.
     pub const AGC_ELEMENT: &'static str = "AGC";
     pub const PPM_ELEMENT: &'static str = "PPM";
+    /// The second chain and what it feeds — the same names a LimeSDR's use, so
+    /// the main window's diversity strip drives either without knowing which
+    /// board is behind it.
+    pub const AUX_GAIN_ELEMENT: &'static str = LimeConfig::AUX_GAIN_ELEMENT;
+    pub const DIV_MODE_ELEMENT: &'static str = DIV_MODE_ELEMENT;
+    pub const DIV_RATE_ELEMENT: &'static str = DIV_RATE_ELEMENT;
+    pub const DIV_TAPS_ELEMENT: &'static str = DIV_TAPS_ELEMENT;
+    pub const DIV_FREEZE_ELEMENT: &'static str = DIV_FREEZE_ELEMENT;
+    pub const DIV_RESET_ELEMENT: &'static str = DIV_RESET_ELEMENT;
+    pub const PS_BINS_ELEMENT: &'static str = LimeConfig::PS_BINS_ELEMENT;
+    pub const PS_RATE_ELEMENT: &'static str = LimeConfig::PS_RATE_ELEMENT;
+    pub const PS_FREEZE_ELEMENT: &'static str = LimeConfig::PS_FREEZE_ELEMENT;
+    pub const PS_RESET_ELEMENT: &'static str = LimeConfig::PS_RESET_ELEMENT;
 
     /// Sample rates offered in the UI.
     ///
@@ -5439,16 +5540,15 @@ impl PlutoConfig {
     /// Ethernet gadget will actually carry: 2 Msps of 16-bit I/Q is 64 Mbit/s
     /// before framing, which is already most of the link.
     ///
-    /// The entries below [`Self::NO_FIR_FLOOR_HZ`] need a FIR configuration
-    /// loaded into the part, which sdroxide does not do — a stock Pluto rounds
-    /// them all up to that floor and says so on connect. They are still offered
-    /// because a board someone else has configured, or an IIO device that is
-    /// not a Pluto at all, can honour them.
+    /// The entries below [`Self::NO_FIR_FLOOR_HZ`] need a decimating FIR
+    /// loaded into the part. sdroxide loads one when the board accepts a FIR
+    /// configuration; a board that does not rounds them up to that floor and
+    /// says so on connect.
     pub const SAMPLE_RATES: [f64; 6] =
         [521_000.0, 1_000_000.0, 2_000_000.0, 2_500_000.0, 3_840_000.0, 5_000_000.0];
 
-    /// The lowest rate an AD936x can produce with its FIR decimator bypassed,
-    /// which is how a Pluto arrives and how sdroxide leaves it.
+    /// The lowest rate an AD936x can produce with its FIR decimator bypassed.
+    /// Below it sdroxide loads a decimate-by-4 FIR and leaves it enabled.
     ///
     /// The part's clock-chain solver accepts a rate only if `rate × 12` clears
     /// the ADC's 25 MHz minimum, so the true floor is 25 MHz / 12 = 2083333.33
@@ -5976,11 +6076,43 @@ pub struct SdrPlayConfig {
     /// use. Turning it on also lifts the AGC set-point ceiling to 0 dBFS.
     #[serde(default)]
     pub extended_if_gr: bool,
+    /// Let the receiver choose its own LNA state: more attenuation while the
+    /// service reports the converter overloaded or the IF AGC has run out of
+    /// reduction, less again once neither is true — never less than
+    /// [`Self::lna_state`], which becomes the most front-end gain the loop may
+    /// use rather than the state the receiver sits in.
+    ///
+    /// Off by default, like the Hermes-Lite's overload loop and for its
+    /// reason: it moves a control the operator set.
+    #[serde(default)]
+    pub auto_lna: bool,
     /// RSPduo only: run the other tuner too — combined with this one, or as a
     /// radio of its own. Read from `radio.json` under either name: the block
     /// was called `diversity` when combining was all it could do.
     #[serde(alias = "diversity")]
     pub duo: SdrPlayDuo,
+    /// Run a single tuner at a low IF rather than at zero IF: the ADC at
+    /// 6 MHz, the signal on a 1.620 MHz IF, which the service mixes down to
+    /// 2 Msps (decimated further for narrower rates). Nothing of the band then
+    /// sits on the tuner's own LO, so the DC spike, the LO leakage and the
+    /// I/Q image at the centre of the span are gone — at the price of 2 Msps
+    /// and a 1.536 MHz filter at the most. SDRuno runs an RSP this way at
+    /// 2 Msps and below. An RSPduo running both tuners is at a low IF anyway.
+    ///
+    /// On by default, and obeyed up to [`Self::LOW_IF_MAX_HZ`]: a wider rate
+    /// runs at zero IF, the only arrangement that reaches it, so a
+    /// configuration set to 6 or 8 Msps keeps its span (see
+    /// [`Self::runs_low_if`]).
+    // Why: HDZ 2026-11-13 (pictures, zero IF beside low IF): "der Chip reicht,
+    //      das nervt, default mach mal low IF".
+    // Why: HDZ 2026-11-13 (picture, PANO 125–140 MHz on an RSP1A, a line in
+    //      the middle of every slice): "wenn du dir den Müll anschaust, den der
+    //      Treiber derzeit produziert, siehst du die Artefakt-Nähte … im Panel
+    //      wäre noch Platz für einen Chip zeroIF"; "im normalen Betrieb auch".
+    // No field-level `#[serde(default)]`: that would read `false` for a
+    // `radio.json` written before the field, and keep existing setups at zero
+    // IF. The container default turns it on for them as well.
+    pub low_if: bool,
 }
 
 impl Default for SdrPlayConfig {
@@ -6002,7 +6134,9 @@ impl Default for SdrPlayConfig {
             hdr: false,
             hdr_bw: SdrPlayHdrBw::default(),
             extended_if_gr: false,
+            auto_lna: false,
             duo: SdrPlayDuo::default(),
+            low_if: true,
         }
     }
 }
@@ -6128,6 +6262,11 @@ impl SdrPlayConfig {
     pub const HDR_BW_ELEMENT: &'static str = "HDRBW";
     /// Whether the IF gain reduction may go below the API's 20 dB floor.
     pub const EXTENDED_IF_GR_ELEMENT: &'static str = "EXTGR";
+    /// Whether the LNA state is chosen automatically — [`Self::auto_lna`].
+    /// Unlike the switches above, the source reports this one back beside its
+    /// gains, because the main window carries it on the LNA rail's label,
+    /// which is lit while the loop runs and has to show how the receiver stands.
+    pub const AUTO_LNA_ELEMENT: &'static str = "AUTOLNA";
     /// The RSPduo's second tuner and the diversity filter, through the same
     /// door — the filter's names being the shared ones ([`DIV_MODE_ELEMENT`]
     /// and friends). The two gains are carried negated, like the main
@@ -6144,6 +6283,16 @@ impl SdrPlayConfig {
     /// `MAX_BB_GR`).
     pub const IF_GR_MIN: i32 = 20;
     pub const IF_GR_MAX: i32 = 59;
+    /// The widest rate a single tuner runs at a low IF: what the service's
+    /// downconverter delivers from the 1.620 MHz IF.
+    pub const LOW_IF_MAX_HZ: f64 = 2_000_000.0;
+
+    /// Whether a single tuner runs at the low IF: asked for, and at a rate it
+    /// reaches. (An RSPduo running both tuners is at a low IF regardless.)
+    pub fn runs_low_if(&self) -> bool {
+        self.low_if && self.sample_rate_hz <= Self::LOW_IF_MAX_HZ
+    }
+
     /// The floor with [`Self::extended_if_gr`] on (`EXTENDED_MIN_GR`).
     pub const IF_GR_MIN_EXTENDED: i32 = 0;
 
@@ -6428,6 +6577,12 @@ pub struct Transverter {
     /// their built-in attenuator.
     #[serde(default = "default_xvtr_drive")]
     pub tx_drive: f32,
+    /// Send transmit out of the radio's low-power transverter port while this
+    /// row is selected, and back to the PA when the dial leaves its band. Only
+    /// an ELAD FDM-DUO has one sdroxide can switch (its 0 dBm RF OUT, menu 33
+    /// `TX OUT`); ignored on every other radio.
+    #[serde(default)]
+    pub elad_rf_out: bool,
 }
 
 fn default_xvtr_enabled() -> bool {
@@ -6448,6 +6603,7 @@ impl Default for Transverter {
             offset_hz: 0.0,
             tx: ConverterTx::Off,
             tx_drive: default_xvtr_drive(),
+            elad_rf_out: false,
         }
     }
 }
@@ -6809,6 +6965,30 @@ impl PanadapterTap {
         match self {
             PanadapterTap::Antenna => "Antenna (shared with the radio)",
             PanadapterTap::IfOutput => "The radio's I.F. output",
+        }
+    }
+}
+
+/// Which speaker channels a radio's audio goes to (#654): both, or one ear
+/// only — two radios on one headset, one per side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum AudioRoute {
+    /// Both channels: a sub receiver on the right, as it always was.
+    #[default]
+    Both,
+    /// The left channel only, the main and sub receivers mixed into it.
+    Left,
+    /// The right channel only, the main and sub receivers mixed into it.
+    Right,
+}
+
+impl AudioRoute {
+    pub const ALL: [AudioRoute; 3] = [AudioRoute::Both, AudioRoute::Left, AudioRoute::Right];
+    pub fn label(self) -> &'static str {
+        match self {
+            AudioRoute::Both => "Both channels",
+            AudioRoute::Left => "Left only",
+            AudioRoute::Right => "Right only",
         }
     }
 }
@@ -7433,6 +7613,31 @@ pub struct RadioConfig {
     /// refuses to make its rated power. See [`Self::tx_drive_ceiling`] for what
     /// it is for and why it is not the band table.
     pub tx_drive_max: Option<f32>,
+    /// This radio's S-meter calibration, in dB, added to the station's
+    /// `cal_offset_db`. An SDR's meter reads dBFS until it is told where zero
+    /// is, and the station-wide figure lived only in `config.toml` with no
+    /// control for it — and is wrong for every radio but the one it was set
+    /// against (#642). Settable from Settings → Radio and applied live.
+    ///
+    /// `0.0` in a configuration written before this existed: the meter reads
+    /// exactly as it did. Appended last, as every field here is.
+    pub s_meter_cal_db: f32,
+    /// Which speaker channels this radio's audio goes to. See [`AudioRoute`].
+    /// `Both` in a configuration written before this existed. Appended last.
+    pub audio_route: AudioRoute,
+    /// One receive gain on every band, as before #605. Off — the default — the
+    /// gain stages are remembered per band and restored as the dial crosses
+    /// into one; a band never set keeps whatever gain is in force. Appended
+    /// last.
+    pub same_gain_all_bands: bool,
+    /// Leave the I/Q window where it is when the dial comes to rest near its
+    /// edge, instead of centring it after a few seconds (the engine's
+    /// `recentre_after_dwell`). Stored as the opt-out so that a configuration
+    /// written before this existed — and the derived default — keep centring,
+    /// which is what a receiver with a centre of its own should do.
+    ///
+    /// Appended last: the protocol numbers fields by position.
+    pub dwell_recentre_off: bool,
 }
 
 impl RadioConfig {
@@ -8082,7 +8287,12 @@ mod tests {
             // asking an RSPduo for a mode the operator never chose.
             assert!(!cfg.sdrplay.duo.enabled, "after loading {json}");
             assert!(!cfg.sdrplay.wants_dual_tuner());
+            assert!(cfg.sdrplay.low_if, "low IF by default after loading {json}");
         }
+        // A block written before `low_if` existed turns it on too.
+        let older: RadioConfig =
+            serde_json::from_str(r#"{"sdrplay": {"bias_tee": false}}"#).expect("parses");
+        assert!(older.sdrplay.low_if);
         // A configuration that *does* ask for it keeps the rest of the block's
         // defaults rather than zeroing them — a filter with no taps and no
         // adaptation rate would combine nothing at all. Written under the name
@@ -8825,6 +9035,22 @@ mod tests {
         // below the tuner's own floor.
         assert_eq!(Rx888Config::vhf_crossover_hz(CLOCK), 64_800_000.0);
         assert_eq!(Rx888Config::vhf_crossover_hz(32_400_000.0), 24_000_000.0);
+    }
+
+    /// The band an RX-888 reports rides its gains, and only a report says it:
+    /// a list without the element is "unknown", which the top bar treats as
+    /// today's HF controls rather than guessing from the dial.
+    #[test]
+    fn the_rx888s_band_is_read_from_its_reported_gains() {
+        let g = |v: Option<f64>| {
+            let mut g = vec![(Rx888Config::ATT_ELEMENT.to_string(), -10.0)];
+            g.extend(v.map(|v| (Rx888Config::VHF_ELEMENT.to_string(), v)));
+            g
+        };
+        assert_eq!(Rx888Config::on_vhf(&g(Some(1.0))), Some(true));
+        assert_eq!(Rx888Config::on_vhf(&g(Some(0.0))), Some(false));
+        assert_eq!(Rx888Config::on_vhf(&g(None)), None);
+        assert_eq!(Rx888Config::on_vhf(&[]), None);
     }
 
     #[test]

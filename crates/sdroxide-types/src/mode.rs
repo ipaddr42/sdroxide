@@ -4,6 +4,10 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Mode {
     Lsb,
+    /// The alias reads a config saved by 1.7.0 with a mode that has since
+    /// been removed: an unknown variant would quarantine the whole file, and
+    /// that mode ran on USB. Names only — postcard numbers by position.
+    #[serde(alias = "VaraHf")]
     Usb,
     Cw,
     Am,
@@ -362,6 +366,64 @@ pub enum Mode {
     /// message repeats for the length of the over. Appended for the same reason
     /// as [`Mode::Hell`].
     Fsk441,
+    /// JTTY — the WSJT-X 3.2 RTTY-like **asynchronous** text mode.
+    ///
+    /// Not slotted: a transmission can start at any instant, so
+    /// [`Mode::slot_timing`] answers `None` and the receiver keeps a rolling
+    /// audio window rather than a slot buffer. Each ~1.888 s frame carries a
+    /// short text or typed contest atom (calls, serials, grids, control
+    /// phrases) over a narrow (≈127 Hz) 4-GFSK signal with a tail-biting
+    /// convolutional code, so it copies where 45.45-baud RTTY goes marginal.
+    /// Appended for the same reason as [`Mode::Hell`].
+    Jtty,
+    /// Mercury — Rhizomatica's HF ARQ modem (codec2 OFDM data modes with an
+    /// MFSK floor and a carousel ARQ), the one HERMES stations run; linked in
+    /// from `vendor/mercury`.
+    ///
+    /// A connected-mode link driven over a TNC host interface: the Winlink window,
+    /// the operator's panel, or an external program (Pat, BPQ, VarAC) on the
+    /// TCP host ports. Upper sideband whatever the band, 500 or 2300 Hz wide
+    /// centred on 1500 Hz of audio — the width is a setting
+    /// ([`crate::DigiConfig::mercury_bw`]), not part of the mode. Appended for
+    /// the same reason as [`Mode::Hell`].
+    Mercury,
+    /// Data2G — arodland's OFDM HF ARQ modem with LDPC/polar codes, hybrid ARQ
+    /// and a learned rate shifter; linked in from `vendor/data2g`.
+    ///
+    /// Driven exactly as [`Mode::Mercury`] is. 500, 1200 or 2300 Hz (a 2400 Hz
+    /// band) centred near 1525 Hz of audio, chosen by
+    /// [`crate::DigiConfig::data2g_bw`]. Appended for the same reason as
+    /// [`Mode::Hell`].
+    Data2g,
+    /// MT63 — the 64-carrier Walsh-spread OFDM keyboard mode, wide and slow but
+    /// very robust: a burst is interleaved over many characters and every
+    /// character is spread over all 64 carriers. USB underneath.
+    ///
+    /// The bandwidth and interleave are [`crate::DigiConfig::mt63_mode`].
+    /// Appended for the same reason as [`Mode::Hell`].
+    Mt63,
+    /// MFSK — fldigi's IZ8BLY multi-tone family (MFSK4/8/11/16/22/31/32/64/128
+    /// and the two long-interleave variants), a keyboard mode. USB underneath.
+    ///
+    /// The variant is [`crate::DigiConfig::mfsk_mode`], because they are one
+    /// modem at different symbol rates rather than eleven decoders. Appended
+    /// for the same reason as [`Mode::Hell`].
+    Mfsk,
+    /// DominoEX — incremental frequency keying (IFK+) over 18 tones with no
+    /// forward error correction: the data is the step between successive
+    /// tones, one to three nibbles of its own alphabet per character. USB
+    /// underneath. The variant is [`crate::DigiConfig::domino_mode`].
+    ///
+    /// Appended for the same reason as [`Mode::Hell`].
+    DominoEx,
+    /// Contestia — Olivia's engine with six-bit characters: a 32-symbol block,
+    /// its own scrambler and character map, so about twice Olivia's text rate
+    /// for a little less robustness. USB underneath. The tones and bandwidth are
+    /// Olivia's fields ([`crate::DigiConfig::olivia_tones`] and
+    /// [`crate::DigiConfig::olivia_bw_hz`]).
+    ///
+    /// Appended for the same reason as [`Mode::Hell`].
+    Contestia,
 }
 
 /// The bands on which a mode that keeps phone practice rides the lower
@@ -380,9 +442,23 @@ const PHONE_LSB_BANDS: [(f64, f64); 3] =
     [(1_800_000.0, 2_000_000.0), (3_500_000.0, 4_000_000.0), (7_000_000.0, 7_300_000.0)];
 
 impl Mode {
+    /// The modes a hardware mode key steps through: voice, CW and the two
+    /// digital modes most stations live on. See [`crate::Action::ModeNextEveryday`].
+    pub const EVERYDAY: [Mode; 9] = [
+        Mode::Lsb,
+        Mode::Usb,
+        Mode::Cw,
+        Mode::Am,
+        Mode::Nfm,
+        Mode::Digu,
+        Mode::Digl,
+        Mode::Ft8,
+        Mode::Ft4,
+    ];
+
     /// Every mode, in the order they cycle and appear in the picker — which is
     /// deliberately *not* the enum's declaration order (see [`Mode::Hell`]).
-    pub const ALL: [Mode; 49] = [
+    pub const ALL: [Mode; 56] = [
         Mode::Lsb,
         Mode::Usb,
         Mode::Cw,
@@ -411,6 +487,8 @@ impl Mode {
         Mode::RttyFm,
         Mode::Packet,
         Mode::PacketHf,
+        Mode::Mercury,
+        Mode::Data2g,
         Mode::Aprs,
         Mode::Sstv,
         Mode::SstvFm,
@@ -420,6 +498,10 @@ impl Mode {
         Mode::Acars,
         Mode::Olivia,
         Mode::Thor,
+        Mode::Contestia,
+        Mode::DominoEx,
+        Mode::Mfsk,
+        Mode::Mt63,
         Mode::Fsq,
         Mode::AtChat,
         Mode::Hell,
@@ -432,6 +514,7 @@ impl Mode {
         Mode::Fst4,
         Mode::Q65,
         Mode::Fsk441,
+        Mode::Jtty,
     ];
 
     /// The digital modes handled by a dedicated decode/encode engine (the
@@ -439,7 +522,7 @@ impl Mode {
     /// packet, RF Paint). All are USB underneath except RIFP, VHF packet and
     /// VHF SSTV, which frequency-modulate the carrier, and ACARS, which is
     /// received in AM.
-    pub const DIGITAL: [Mode; 31] = [
+    pub const DIGITAL: [Mode; 38] = [
         Mode::Ft8,
         Mode::Ft4,
         Mode::Ft2,
@@ -452,11 +535,16 @@ impl Mode {
         Mode::Fst4,
         Mode::Q65,
         Mode::Fsk441,
+        Mode::Jtty,
         Mode::Psk,
         Mode::Rtty,
         Mode::RttyFm,
         Mode::Olivia,
         Mode::Thor,
+        Mode::Contestia,
+        Mode::DominoEx,
+        Mode::Mfsk,
+        Mode::Mt63,
         Mode::Fsq,
         Mode::AtChat,
         Mode::Hell,
@@ -470,6 +558,8 @@ impl Mode {
         Mode::Rade,
         Mode::Packet,
         Mode::PacketHf,
+        Mode::Mercury,
+        Mode::Data2g,
         Mode::Aprs,
     ];
 
@@ -492,6 +582,10 @@ impl Mode {
                 | Mode::Rifp
                 | Mode::Olivia
                 | Mode::Thor
+                | Mode::Contestia
+                | Mode::DominoEx
+                | Mode::Mfsk
+                | Mode::Mt63
                 | Mode::Fsq
                 | Mode::AtChat
                 | Mode::Hell
@@ -501,6 +595,8 @@ impl Mode {
                 | Mode::Navtex
                 | Mode::Packet
                 | Mode::PacketHf
+                | Mode::Mercury
+                | Mode::Data2g
                 | Mode::Aprs
                 | Mode::Msk144
                 | Mode::Jt65
@@ -508,6 +604,7 @@ impl Mode {
                 | Mode::Fst4
                 | Mode::Q65
                 | Mode::Fsk441
+                | Mode::Jtty
         )
     }
 
@@ -520,6 +617,14 @@ impl Mode {
     /// route, the packet monitor — and APRS is none of those.
     pub fn is_packet(self) -> bool {
         matches!(self, Mode::Packet | Mode::PacketHf)
+    }
+
+    /// True for the TNC modems, Mercury and Data2G: connected-mode ARQ links
+    /// driven over a TNC host interface. Not a member of
+    /// [`Self::is_packet`]: the two share a purpose (a Winlink route) and
+    /// nothing else.
+    pub fn is_tnc_modem(self) -> bool {
+        matches!(self, Mode::Mercury | Mode::Data2g)
     }
 
     /// True for APRS.
@@ -660,7 +765,16 @@ impl Mode {
     pub fn is_text_modem(self) -> bool {
         matches!(
             self,
-            Mode::Psk | Mode::Rtty | Mode::RttyFm | Mode::Olivia | Mode::Thor | Mode::Fsq
+            Mode::Psk
+                | Mode::Rtty
+                | Mode::RttyFm
+                | Mode::Olivia
+                | Mode::Thor
+                | Mode::Contestia
+                | Mode::DominoEx
+                | Mode::Mfsk
+                | Mode::Fsq
+                | Mode::Mt63
         )
     }
 
@@ -719,7 +833,7 @@ impl Mode {
     /// Used by the transmit lockout, which needs to know how far above the
     /// carrier the emission actually reaches. The figures are tones times tone
     /// spacing: FT8 is 8 × 6.25, FT4 is 4 × 20.833, FT2 is 4 × 41.667 (see
-    /// `Ft2::TONE_SPACING_HZ`), WSPR is 4 × 1.4648.
+    /// `Ft2::TONE_SPACING_HZ`), WSPR is 4 × 1.4648, JTTY is 4 × 31.25.
     ///
     /// JS8 is given its WIDEST speed, Turbo's 160 Hz, because a `Mode` does not
     /// know which speed is set — [`crate::Js8Speed::bandwidth_hz`] does, and is
@@ -733,6 +847,7 @@ impl Mode {
             Mode::Ft2 => Some(166.7),
             Mode::Js8 => Some(crate::Js8Speed::Turbo.bandwidth_hz()),
             Mode::Wspr => Some(6.0),
+            Mode::Jtty => Some(125.0),
             _ => None,
         }
     }
@@ -934,6 +1049,10 @@ impl Mode {
             Mode::SstvFm => "SSTV-FM",
             Mode::Olivia => "OLIVIA",
             Mode::Thor => "THOR",
+            Mode::Contestia => "CONTESTIA",
+            Mode::DominoEx => "DOMINOEX",
+            Mode::Mfsk => "MFSK",
+            Mode::Mt63 => "MT63",
             Mode::Fsq => "FSQ",
             Mode::Hell => "HELL",
             Mode::RfPaint => "RFPAINT",
@@ -960,6 +1079,9 @@ impl Mode {
             Mode::Fst4 => "FST4",
             Mode::Q65 => "Q65",
             Mode::Fsk441 => "FSK441",
+            Mode::Jtty => "JTTY",
+            Mode::Mercury => "MERCURY",
+            Mode::Data2g => "DATA2G",
         }
     }
 
@@ -1010,11 +1132,17 @@ impl Mode {
                 | Mode::Rtty
                 | Mode::Olivia
                 | Mode::Thor
+                | Mode::Contestia
+                | Mode::DominoEx
+                | Mode::Mfsk
+                | Mode::Mt63
                 | Mode::Fsq
                 | Mode::Hell
                 | Mode::RfPaint
                 | Mode::Packet
                 | Mode::PacketHf
+                | Mode::Mercury
+                | Mode::Data2g
                 | Mode::Navtex
                 | Mode::Wefax
                 | Mode::Msk144
@@ -1023,6 +1151,7 @@ impl Mode {
                 | Mode::Fst4
                 | Mode::Q65
                 | Mode::Fsk441
+                | Mode::Jtty
         );
         crate::ModeProfile {
             agc: Some(if weak_digi { AgcMode::Slow } else { AgcMode::Med }),
@@ -1031,8 +1160,21 @@ impl Mode {
             squelch_db: Some(crate::SQUELCH_OPEN_DB),
             noise_reduction: Some(NrLevel::Off),
             auto_notch: Some(false),
+            sam_sideband: Some(crate::SamSideband::Mrc),
+            sam_mrc_tau_s: Some(crate::SAM_MRC_DEFAULT_TAU_S),
             wfm_stereo: Some(true),
+            fm_decrackle: Some(true),
+            fm_deemph: Some(true),
+            fm_decrackle_dip: Some(crate::FM_DECRACKLE_DEFAULT_DIP),
             binaural: Some(false),
+            hum_filter: Some(false),
+            sk_filter: Some(false),
+            sk_filter_tau_s: Some(crate::SK_FILTER_DEFAULT_TAU_S),
+            sk_filter_open_s: Some(crate::SK_FILTER_DEFAULT_OPEN_S),
+            sk_filter_close_s: Some(crate::SK_FILTER_DEFAULT_CLOSE_S),
+            sk_filter_width: Some(crate::SK_FILTER_DEFAULT_WIDTH),
+            sk_filter_after_nr: Some(crate::SK_FILTER_DEFAULT_AFTER_NR),
+            sk_filter_boost_db: Some(crate::SK_FILTER_DEFAULT_BOOST_DB),
         }
     }
 
@@ -1109,10 +1251,15 @@ impl Mode {
             | Mode::Sstv
             | Mode::Olivia
             | Mode::Thor
+            | Mode::Contestia
+            | Mode::DominoEx
+            | Mode::Mfsk
+            | Mode::Mt63
             | Mode::Fsq
             | Mode::Hell
             | Mode::RfPaint
-            | Mode::Fsk441 => (100.0, 3300.0),
+            | Mode::Fsk441
+            | Mode::Jtty => (100.0, 3300.0),
             // The fax subcarrier is 1900 Hz ± 400; the wider passband leaves
             // room for a receiver tuned a few hundred hertz off, which is the
             // normal state of affairs on a chart found by ear.
@@ -1163,6 +1310,10 @@ impl Mode {
             // HF packet is 300 baud AFSK on a sideband, tones around
             // 1600/1800 Hz — an ordinary keyboard-mode passband.
             Mode::PacketHf => (150.0, 2850.0),
+            // The widest setting of each with a little room; the presets
+            // narrow it to the width the link runs.
+            Mode::Mercury => (300.0, 2700.0),
+            Mode::Data2g => (300.0, 2750.0),
         }
     }
 
@@ -1346,19 +1497,26 @@ impl Mode {
             | Mode::Navtex
             | Mode::Olivia
             | Mode::Thor
+            | Mode::Contestia
+            | Mode::DominoEx
+            | Mode::Mfsk
+            | Mode::Mt63
             | Mode::Fsq
             | Mode::Hell
             | Mode::RfPaint
             | Mode::Rade
             | Mode::Packet
             | Mode::PacketHf
+            | Mode::Mercury
+            | Mode::Data2g
             | Mode::Aprs
             | Mode::Msk144
             | Mode::Jt65
             | Mode::Jt9
             | Mode::Fst4
             | Mode::Q65
-            | Mode::Fsk441 => C::Data,
+            | Mode::Fsk441
+            | Mode::Jtty => C::Data,
         }
     }
 
@@ -1424,8 +1582,22 @@ impl Mode {
     /// sustained and full of low notes — is the programme itself. On AM it
     /// took the audio away with the whistle (issue #434), and DRM's decoded
     /// audio is the same material.
+    ///
+    /// **Not on the image and tone modes either.** SSTV, WEFAX, Hell and RF
+    /// Paint are *made* of steady tones — the sync pulses, the subcarrier, the
+    /// low video frequencies — so a canceller that removes anything persistent
+    /// removes the picture. An operator in SSTV with the notch on saw the low
+    /// end (around 200–290 Hz, where the sync and the dark video sit) eaten
+    /// away to a dead band in the waterfall and the spectrum. The same argument
+    /// covers the receive-only image lanes: their content is tone, not voice.
     pub fn auto_notch_applies(self) -> bool {
-        !matches!(self, Mode::Am | Mode::Sam | Mode::Wfm | Mode::Drm | Mode::HdRadio)
+        if matches!(self, Mode::Am | Mode::Sam | Mode::Wfm | Mode::Drm | Mode::HdRadio) {
+            return false;
+        }
+        if self.is_image() || self.is_wefax() || self.is_hell() || self.is_rf_paint() {
+            return false;
+        }
+        true
     }
 
     /// Furthest a filter edge may be dragged from the carrier — bounded by
@@ -1569,6 +1741,12 @@ impl Mode {
                 ("18k", -4100.0, 13_100.0),
                 ("20k", -4700.0, 14_600.0),
             ],
+            // Each width the modem offers: matching the filter to the width the
+            // link runs keeps a neighbour out of the busy detector.
+            Mode::Mercury => &[("500", 950.0, 2050.0), ("2.3k", 300.0, 2700.0)],
+            Mode::Data2g => {
+                &[("500", 1200.0, 1850.0), ("1.2k", 850.0, 2200.0), ("2.4k", 300.0, 2750.0)]
+            }
             // Digital modes have a fixed wide passband; no presets.
             Mode::Wfm
             | Mode::Spec
@@ -1583,6 +1761,10 @@ impl Mode {
             | Mode::Sstv
             | Mode::Olivia
             | Mode::Thor
+            | Mode::Contestia
+            | Mode::DominoEx
+            | Mode::Mfsk
+            | Mode::Mt63
             | Mode::Fsq
             | Mode::Hell
             | Mode::RfPaint
@@ -1598,7 +1780,8 @@ impl Mode {
             | Mode::Jt9
             | Mode::Fst4
             | Mode::Q65
-            | Mode::Fsk441 => &[],
+            | Mode::Fsk441
+            | Mode::Jtty => &[],
         }
     }
 }
@@ -2044,6 +2227,15 @@ impl AgcMode {
         }
     }
 
+    /// [`Self::next`], passing over `Off` where it is not on offer — see
+    /// `DeviceCaps::agc_off_unavailable`.
+    pub fn next_offered(self, offer_off: bool) -> AgcMode {
+        match self.next() {
+            AgcMode::Off if !offer_off => AgcMode::Off.next(),
+            next => next,
+        }
+    }
+
     /// Hang time in milliseconds; `None` means AGC disabled.
     pub fn hang_ms(self) -> Option<f32> {
         match self {
@@ -2055,9 +2247,81 @@ impl AgcMode {
     }
 }
 
+/// The operator's own version of one of a mode's filter preset chips
+/// ([`Mode::filter_presets`]): a label and two edges of their choosing in
+/// place of the built-in ones. Set from a right-click on the chip, kept in
+/// `filter_presets.json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CustomFilterPreset {
+    pub mode: Mode,
+    /// Which built-in chip this stands in for, counted from the left.
+    pub slot: usize,
+    pub label: String,
+    /// Edges in Hz relative to the carrier, like the built-ins.
+    pub lo: f32,
+    pub hi: f32,
+}
+
+/// The chips `mode` shows: its built-in presets, with any of `custom` that
+/// belong to it standing in for theirs.
+pub fn filter_presets_with(mode: Mode, custom: &[CustomFilterPreset]) -> Vec<(String, f32, f32)> {
+    mode.filter_presets()
+        .iter()
+        .enumerate()
+        .map(|(slot, &(label, lo, hi))| {
+            match custom.iter().find(|c| c.mode == mode && c.slot == slot) {
+                Some(c) => (c.label.clone(), c.lo, c.hi),
+                None => (label.to_string(), lo, hi),
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod custom_preset_tests {
+    use super::*;
+
+    #[test]
+    fn a_custom_preset_replaces_only_its_own_chip() {
+        let custom = [CustomFilterPreset {
+            mode: Mode::Usb,
+            slot: 1,
+            label: "Rag".into(),
+            lo: 100.0,
+            hi: 3000.0,
+        }];
+        let usb = filter_presets_with(Mode::Usb, &custom);
+        assert_eq!(usb.len(), Mode::Usb.filter_presets().len());
+        assert_eq!(usb[0].0, "1.8k");
+        assert_eq!(usb[1], ("Rag".to_string(), 100.0, 3000.0));
+        // LSB is its own mode with its own chips.
+        assert_eq!(filter_presets_with(Mode::Lsb, &custom)[1].0, "2.4k");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A radio whose AGC cannot be switched off is walked through its three
+    /// presets only; everywhere else the cycle is the full four.
+    #[test]
+    fn the_agc_cycle_passes_over_off_only_where_it_is_not_on_offer() {
+        let walk = |offer_off| {
+            let mut agc = AgcMode::Fast;
+            (0..4)
+                .map(|_| {
+                    agc = agc.next_offered(offer_off);
+                    agc
+                })
+                .collect::<Vec<_>>()
+        };
+        use AgcMode::*;
+        assert_eq!(walk(true), [Off, Slow, Med, Fast]);
+        assert_eq!(walk(false), [Slow, Med, Fast, Slow]);
+        // An Off already set still leaves for a real preset.
+        assert_eq!(Off.next_offered(false), Slow);
+    }
 
     /// A mode whose passband is a channel about the carrier must have nothing
     /// but symmetric presets, and a mode with an asymmetric preset must not
@@ -2143,6 +2407,13 @@ mod tests {
             (Mode::Fst4, 46),
             (Mode::Q65, 47),
             (Mode::Fsk441, 48),
+            (Mode::Jtty, 49),
+            (Mode::Mercury, 50),
+            (Mode::Data2g, 51),
+            (Mode::Mt63, 52),
+            (Mode::Mfsk, 53),
+            (Mode::DominoEx, 54),
+            (Mode::Contestia, 55),
         ];
         for (mode, index) in pinned {
             assert_eq!(mode as u8, index, "{} moved", mode.label());
@@ -2189,12 +2460,40 @@ mod tests {
         // dropped and nothing listed twice.
         // The last variant *by discriminant*, which is the one appended most
         // recently — not the one that reads last in the picker.
-        let last = Mode::Fsk441 as u8;
+        let last = Mode::Contestia as u8;
         for i in 0..=last {
             let present = Mode::ALL.iter().filter(|m| **m as u8 == i).count();
             assert_eq!(present, 1, "discriminant {i} appears {present} times in Mode::ALL");
         }
         assert_eq!(Mode::ALL.len(), last as usize + 1);
+    }
+
+    /// A mode 1.7.0 shipped was removed after it. A config file naming it
+    /// must still parse, or the whole file is quarantined.
+    #[test]
+    fn a_saved_removed_mode_reads_as_usb() {
+        let m: Mode = serde_json::from_str("\"VaraHf\"").unwrap();
+        assert_eq!(m, Mode::Usb);
+        assert_eq!(serde_json::to_string(&Mode::Usb).unwrap(), "\"Usb\"");
+    }
+
+    /// Every mode offered in the band/mode menu's **Digital** row must be a
+    /// digital mode, and every digital mode must be offerable — the menu
+    /// iterates `Mode::DIGITAL`, not `Mode::ALL`, so a new mode left out of
+    /// `DIGITAL` is simply invisible there even though it cycles and parses.
+    #[test]
+    fn the_digital_menu_row_lists_every_digital_mode() {
+        for m in Mode::DIGITAL {
+            assert!(m.is_digital(), "{m:?} is in the Digital menu row but is not digital");
+        }
+        for m in Mode::ALL {
+            if m.is_digital() {
+                assert!(
+                    Mode::DIGITAL.contains(&m),
+                    "{m:?} is digital but missing from the Digital menu row"
+                );
+            }
+        }
     }
 
     /// RTTY on an FM carrier is the same modem on a different radio, and every

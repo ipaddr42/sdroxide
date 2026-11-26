@@ -85,7 +85,35 @@ const TAIL_US: f64 = MSG_US + 4.0;
 /// correlator spending 112 bit comparisons on a stretch of pure noise whose
 /// samples happen to fall in the right order, which at 2.4 million samples a
 /// second is often.
-const PULSE_OVER_NOISE: f32 = 3.0;
+///
+/// Measured against the noise's **mean** power ([`Demod::noise_floor`]), and
+/// 2.5 is where it costs nothing: on complex Gaussian noise the correlator's
+/// false candidates fall from ~98 000 a second at 2.4 Msps to under a hundred,
+/// and the worker from ~90 % of a core to under 10 % (from ~280 % to ~22 % at
+/// 8 Msps), while recall on a DF17 swept across every arrival phase is the same
+/// to the message at 2.4 Msps from 12 dB SNR and at 4 Msps from 10 dB; only at
+/// the very edge (8 dB) does it give up one or two in forty. The contrast gates
+/// below are what set the sensitivity; this one only keeps them from being
+/// asked about noise.
+const PULSE_OVER_NOISE: f32 = 2.5;
+
+/// What the lower quartile of the envelope power is, as a fraction of its mean,
+/// on receiver noise.
+///
+/// The noise a receiver hands over is complex Gaussian, so its power is
+/// exponentially distributed and its lower quartile sits at `ln(4/3)` ≈ 0.288
+/// of the mean. [`Demod::track_noise`] measures the quartile — it is what stays
+/// put under traffic — and divides by this to get the mean back.
+///
+/// Reading the quartile *as* the floor, which is what this decoder first did,
+/// put the gate at 3 × 0.288 = 0.86 of the mean noise power: below the average
+/// noise sample. Gaussian noise crosses that about 40 % of the time, so the
+/// first-chip rejection let through nearly half of every second, each of them
+/// paid for the refine and up to seven 112-bit slices, and the worker sat at
+/// 100 % of a core on an empty sky (Kevin's Pluto, fork discussion #16). The
+/// test that should have caught it used *uniform* noise, whose power has no
+/// tail to cross.
+const Q1_OF_MEAN: f32 = 0.287_682;
 
 /// How well the preamble has to match, as a normalised contrast between the
 /// four lit chips and the six dark ones — see [`Demod::contrast`].
@@ -142,6 +170,10 @@ pub struct Candidate {
     pub confidence: f32,
     /// Peak envelope of the preamble, dBFS. Negative on any real signal.
     pub rssi_dbfs: f32,
+    /// Start of the burst (the first preamble pulse), in samples of the
+    /// buffer it was read from. Only meaningful until the next
+    /// [`Demod::push`] (see [`Demod::carrier_of`]).
+    start: f64,
 }
 
 /// Rolling demodulator over one receiver window.
@@ -151,6 +183,13 @@ pub struct Demod {
     sps_us: f64,
     /// Envelope power, with [`TAIL_US`] of the previous block still in front.
     power: Vec<f32>,
+    /// The I/Q `power` was taken from, kept alongside it and trimmed with it,
+    /// for the carrier measurement — the envelope has thrown the phase away.
+    iq: Vec<Complex32>,
+    /// FFT for [`Demod::carrier_offset`], planned once for this rate.
+    fft: std::sync::Arc<dyn rustfft::Fft<f32>>,
+    /// Its buffer, kept so a message does not allocate.
+    spectrum: Vec<Complex32>,
     /// Running sum of `power`, one longer: `psum[j]` is the total before sample
     /// `j`.
     ///
@@ -165,7 +204,7 @@ pub struct Demod {
     psum: Vec<f64>,
     /// How many samples of `power` are carried over from last time.
     carried: usize,
-    /// Slowly-tracked noise floor in power units.
+    /// Slowly-tracked mean noise power, in power units.
     noise: f32,
     /// The floor has seen at least one block.
     ///
@@ -198,6 +237,9 @@ impl Demod {
             rate_hz,
             sps_us: rate_hz / 1e6,
             power: Vec::new(),
+            iq: Vec::new(),
+            fft: rustfft::FftPlanner::new().plan_fft_forward(carrier_fft_len(rate_hz)),
+            spectrum: Vec::new(),
             psum: vec![0.0],
             carried: 0,
             // Starts pessimistic and tracks down: a floor that begins at zero
@@ -215,8 +257,8 @@ impl Demod {
         self.rate_hz
     }
 
-    /// The noise floor the gate is measuring against, in power units. For the
-    /// tests and the replay tool.
+    /// The mean noise power the gate is measuring against, in power units. For
+    /// the tests and the replay tool.
     pub fn noise_floor(&self) -> f32 {
         self.noise
     }
@@ -235,12 +277,14 @@ impl Demod {
         let tail = (TAIL_US * self.sps_us).ceil() as usize;
         if self.power.len() > tail {
             self.power.drain(..self.power.len() - tail);
+            self.iq.drain(..self.iq.len() - tail);
         }
         self.carried = self.power.len();
         self.power.reserve(iq.len());
         for z in iq {
             self.power.push(z.re * z.re + z.im * z.im);
         }
+        self.iq.extend_from_slice(iq);
         self.seen += iq.len() as u64;
         self.psum.clear();
         self.psum.reserve(self.power.len() + 1);
@@ -511,7 +555,55 @@ impl Demod {
             bytes: msg.to_vec(),
             confidence: conf_sum / nbits as f32,
             rssi_dbfs: rssi_dbfs.min(0.0),
+            start: base,
         })
+    }
+
+    /// Where `c`'s transmitter's carrier sits, Hz from the centre of the
+    /// window, for a candidate from the last [`Demod::push`]. Asked only for
+    /// frames that were accepted: the FFT is too dear for every correlator
+    /// trip on a busy band, most of which are noise or bad CRCs.
+    pub fn carrier_of(&mut self, c: &Candidate) -> Option<f32> {
+        self.carrier_offset(c.start, c.bytes.len() * 8)
+    }
+    /// Where the burst's carrier is, Hz from the window centre.
+    ///
+    /// A Mode S reply is on-off keying of an unmodulated carrier, so about
+    /// half its power is a spectral line at the transmitter's own frequency —
+    /// the rest is the pulse envelope's sidebands, spread over a megahertz or
+    /// two either side. The line is what shows as a trace in a waterfall
+    /// zoomed in on 1090 MHz, one per aircraft: a transponder may sit anywhere
+    /// within ±1 MHz of 1090 (ICAO Annex 10), and each sits at its own
+    /// oscillator's offset, steady over a flight. Doppler is under a
+    /// kilohertz.
+    ///
+    /// Measured as the peak of the burst's spectrum: the samples from the
+    /// first preamble pulse to the last bit, zero-padded into
+    /// [`carrier_fft_len`], with a parabola through the peak and its two
+    /// neighbours. Unambiguous across the whole window, which a phase
+    /// difference between samples is not — at 2.4 Msps a pulse is barely more
+    /// than one sample long.
+    fn carrier_offset(&mut self, start: f64, bits: usize) -> Option<f32> {
+        let n = self.fft.len();
+        let first = start.floor().max(0.0) as usize;
+        let len = ((PREAMBLE_US + bits as f64 * BIT_US) * self.sps_us).ceil() as usize;
+        let last = (first + len.min(n)).min(self.iq.len());
+        if last <= first + 8 {
+            return None;
+        }
+        self.spectrum.clear();
+        self.spectrum.extend_from_slice(&self.iq[first..last]);
+        self.spectrum.resize(n, Complex32::new(0.0, 0.0));
+        self.fft.process(&mut self.spectrum);
+        let p = |k: usize| self.spectrum[k % n].norm_sqr();
+        let k = (0..n).max_by(|&a, &b| p(a).total_cmp(&p(b)))?;
+        // Parabola through the log-power of the peak and its neighbours.
+        let (l, c, r) =
+            (p(k + n - 1).max(1e-30).ln(), p(k).max(1e-30).ln(), p(k + 1).max(1e-30).ln());
+        let den = l - 2.0 * c + r;
+        let frac = if den.abs() > 1e-12 { (0.5 * (l - r) / den).clamp(-0.5, 0.5) } else { 0.0 };
+        let bin = if k > n / 2 { k as f64 - n as f64 } else { k as f64 } + f64::from(frac);
+        Some((bin * self.rate_hz / n as f64) as f32)
     }
 
     /// Track the channel's noise floor from the block just pushed.
@@ -531,7 +623,8 @@ impl Demod {
         // so the sample is not synchronised to the traffic it is measuring.
         let mut sample: Vec<f32> = fresh.iter().step_by(37).copied().collect();
         sample.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        let q = sample[sample.len() / 4];
+        // The quartile, scaled up to the mean it implies — see `Q1_OF_MEAN`.
+        let q = sample[sample.len() / 4] / Q1_OF_MEAN;
         if !self.primed {
             self.primed = true;
             self.noise = q.max(1e-12);
@@ -551,6 +644,14 @@ impl Demod {
 ///
 /// Starts the burst 10 µs in. See [`modulate_at`] for why that is a parameter
 /// worth having.
+/// The carrier FFT's length for a rate: a power of two at least four times a
+/// long message, so the bins are a quarter of the line's own width
+/// (1/120 µs ≈ 8 kHz) before the parabola refines them — 2048 at 2.4 Msps,
+/// about 1.2 kHz a bin.
+fn carrier_fft_len(rate_hz: f64) -> usize {
+    ((MSG_US * rate_hz / 1e6 * 4.0).ceil() as usize).next_power_of_two().max(256)
+}
+
 pub fn modulate(msg: &[u8], rate_hz: f64, amp: f32, nf: f32, seed: u64) -> Vec<Complex32> {
     modulate_at(msg, rate_hz, 10.0, amp, nf, seed)
 }
@@ -797,36 +898,201 @@ mod tests {
     /// Noise alone must not produce messages. The CRC is the real gate, but a
     /// correlator that fires on every other sample would hand it millions of
     /// candidates a second and cost more than the whole receive chain.
+    ///
+    /// **Gaussian** noise, because that is what a receiver produces. This test
+    /// used uniform noise and passed while the decoder raised ~98 000 candidates
+    /// a second on a real empty sky and pinned its worker at 100 % of a core:
+    /// uniform I and Q give an envelope power with no tail, so it never crossed a
+    /// floor the Gaussian tail crosses 40 % of the time. See [`Q1_OF_MEAN`].
     #[test]
     fn noise_alone_yields_almost_no_candidates() {
-        let rate = 2_400_000.0;
-        let mut st = 0xDEAD_BEEFu64;
-        let mut rnd = || {
-            st ^= st << 13;
-            st ^= st >> 7;
-            st ^= st << 17;
-            ((st >> 40) as f32 / 8_388_608.0) - 1.0
-        };
-        // One second of noise.
-        let iq: Vec<Complex32> =
-            (0..2_400_000).map(|_| Complex32::new(0.05 * rnd(), 0.05 * rnd())).collect();
-        let mut d = Demod::new(rate);
-        let mut out = Vec::new();
-        for chunk in iq.chunks(16_384) {
-            d.push(chunk, &mut out);
+        for rate in [2_400_000.0f64, 4_000_000.0, 8_000_000.0] {
+            let mut g = Gauss(0xDEAD_BEEF);
+            // A quarter of a second to settle the tracker, then one second.
+            let warm: Vec<Complex32> = (0..rate as usize / 4).map(|_| g.next(1e-4)).collect();
+            let iq: Vec<Complex32> = (0..rate as usize).map(|_| g.next(1e-4)).collect();
+            let mut d = Demod::new(rate);
+            let mut out = Vec::new();
+            for chunk in warm.chunks(16_384) {
+                d.push(chunk, &mut out);
+            }
+            out.clear();
+            for chunk in iq.chunks(16_384) {
+                d.push(chunk, &mut out);
+            }
+            // The check sequence is what decides whether a candidate is a
+            // message, so a few is harmless; what is not harmless is the work
+            // each one costs. Measured at under a hundred a second at every rate
+            // here, against ~98 000 at 2.4 Msps before the floor was a mean.
+            assert!(
+                out.len() < 2_000,
+                "the correlator fired {} times on a second of Gaussian noise at {rate:.0} sps",
+                out.len()
+            );
         }
-        // A few thousand a second is the design point, not a failure. The
-        // check sequence is what decides whether a candidate is a message, and
-        // a random 112 bits passes it with probability 2⁻²⁴ — then still has to
-        // land on one of the three formats that carry a plain one. At this rate
-        // that is a phantom aircraft about once a day, and the arithmetic costs
-        // a few percent of a core. Tightening the gate to suppress them would
-        // cost real aircraft at the edge of range, which is the wrong trade.
-        assert!(
-            out.len() < 20_000,
-            "the correlator fired {} times on a second of pure noise",
-            out.len()
-        );
+    }
+
+    /// The other half of the noise test: the floor that stopped the correlator
+    /// firing on noise must not have cost the weak aircraft.
+    ///
+    /// A DF17 at every arrival phase in **Gaussian** noise, near where the
+    /// decoder runs out. On these seeds the old gate and this one score the same
+    /// at 2.4 Msps / 15 dB (35/40) and 4 Msps / 10 dB (37/40); at 8 Msps / 8 dB
+    /// the old one had 40 and this 39. Each floor is that, less one.
+    #[test]
+    fn the_noise_floor_costs_no_weak_aircraft() {
+        let np = 1e-4f64;
+        for (rate, snr_db, floor) in
+            [(2_400_000.0f64, 15.0f64, 34usize), (4_000_000.0, 10.0, 36), (8_000_000.0, 8.0, 38)]
+        {
+            let amp = (np * 10f64.powf(snr_db / 10.0)).sqrt() as f32;
+            const N: usize = 40;
+            let mut hits = 0;
+            for k in 0..N {
+                let t0 = 10.0 + (k as f64 / N as f64) * (1e6 / rate);
+                let clean = modulate_at(&DF17, rate, t0, amp, 0.0, 1);
+                let mut g = Gauss(0x5555_0000 + k as u64);
+                let warm: Vec<Complex32> = (0..32_768).map(|_| g.next(np as f32)).collect();
+                let iq: Vec<Complex32> = clean.iter().map(|z| z + g.next(np as f32)).collect();
+                let mut d = Demod::new(rate);
+                let mut out = Vec::new();
+                d.push(&warm, &mut out);
+                out.clear();
+                d.push(&iq, &mut out);
+                if out.iter().any(|c| c.bytes == DF17) {
+                    hits += 1;
+                }
+            }
+            assert!(hits >= floor, "only {hits}/{N} at {snr_db} dB and {rate:.0} sps");
+        }
+    }
+
+    /// The carrier comes back where the transmitter put it, across the
+    /// ±1 MHz a transponder is allowed and at every arrival phase — clean to
+    /// within a kilohertz, and at 15 dB in Gaussian noise to within three.
+    #[test]
+    fn the_carrier_offset_is_measured_where_the_transponder_sits() {
+        let rate = 2_400_000.0f64;
+        let np = 1e-4f64;
+        for (snr_db, tol) in [(None, 1_000.0f32), (Some(15.0f64), 3_000.0)] {
+            for (j, off) in [-950_000.0f64, -175_000.0, 0.0, 37_000.0, 215_000.0, 600_000.0]
+                .into_iter()
+                .enumerate()
+            {
+                for k in 0..8 {
+                    let t0 = 10.0 + (k as f64 / 8.0) * (1e6 / rate);
+                    let amp = snr_db.map_or(0.5, |s| (np * 10f64.powf(s / 10.0)).sqrt()) as f32;
+                    let mut g = Gauss(0x9999_0000 + (j * 8 + k) as u64);
+                    let iq: Vec<Complex32> = modulate_at(&DF17, rate, t0, amp, 0.0, 1)
+                        .iter()
+                        .enumerate()
+                        .map(|(n, z)| {
+                            let ph = std::f64::consts::TAU * off * n as f64 / rate;
+                            let z = z * Complex32::new(ph.cos() as f32, ph.sin() as f32);
+                            if snr_db.is_some() { z + g.next(np as f32) } else { z }
+                        })
+                        .collect();
+                    let warm: Vec<Complex32> = (0..32_768)
+                        .map(|_| {
+                            if snr_db.is_some() {
+                                g.next(np as f32)
+                            } else {
+                                Complex32::new(0.0, 0.0)
+                            }
+                        })
+                        .collect();
+                    let mut d = Demod::new(rate);
+                    let mut out = Vec::new();
+                    d.push(&warm, &mut out);
+                    out.clear();
+                    d.push(&iq, &mut out);
+                    let Some(c) = out.iter().find(|c| c.bytes == DF17) else {
+                        assert!(snr_db.is_some(), "{off} Hz, phase {k}: clean burst lost");
+                        continue;
+                    };
+                    let got = d.carrier_of(c).expect("measured");
+                    assert!(
+                        (got - off as f32).abs() <= tol,
+                        "{off} Hz, phase {k}, {snr_db:?} dB: measured {got:.0} Hz"
+                    );
+                }
+            }
+        }
+    }
+
+    /// What the one-bit repair in [`crate::frame`] buys, for an aircraft
+    /// already tracked: DF17s at every arrival phase in Gaussian noise, at
+    /// levels where the plain check starts losing them. Counted as a frame if
+    /// any candidate the demodulator offers checks out (plain) or checks out
+    /// or repairs (with repair) to the transmitted message. Measured on these
+    /// seeds when written: 104 → 136 of 200 at 2.4 Msps / 12 dB, 20 → 28 at
+    /// 10 dB, 78 → 95 at 4 Msps / 8 dB, and no wrong message. Each floor is the
+    /// repaired count less two.
+    #[test]
+    fn a_one_bit_repair_recovers_weak_squitters() {
+        let np = 1e-4f64;
+        let icao = u32::from(DF17[1]) << 16 | u32::from(DF17[2]) << 8 | u32::from(DF17[3]);
+        let want = crate::frame::accept(&DF17, |_| false).unwrap().message().clone();
+        for (rate, snr_db, floor) in
+            [(2_400_000.0f64, 12.0f64, 134usize), (2_400_000.0, 10.0, 26), (4_000_000.0, 8.0, 93)]
+        {
+            let amp = (np * 10f64.powf(snr_db / 10.0)).sqrt() as f32;
+            const N: usize = 200;
+            let (mut plain, mut repaired, mut wrong) = (0usize, 0usize, 0usize);
+            for k in 0..N {
+                let t0 = 10.0 + (k as f64 / N as f64) * (1e6 / rate);
+                let clean = modulate_at(&DF17, rate, t0, amp, 0.0, 1);
+                let mut g = Gauss(0x7777_0000 + k as u64);
+                let warm: Vec<Complex32> = (0..32_768).map(|_| g.next(np as f32)).collect();
+                let iq: Vec<Complex32> = clean.iter().map(|z| z + g.next(np as f32)).collect();
+                let mut d = Demod::new(rate);
+                let mut out = Vec::new();
+                d.push(&warm, &mut out);
+                out.clear();
+                d.push(&iq, &mut out);
+                if out.iter().any(|c| c.bytes == DF17) {
+                    plain += 1;
+                }
+                let mut got = false;
+                for c in &out {
+                    if let Ok(acc) = crate::frame::accept(&c.bytes, |i| i == icao) {
+                        if *acc.message() == want {
+                            got = true;
+                        } else if acc.icao() == icao {
+                            wrong += 1;
+                        }
+                    }
+                }
+                repaired += usize::from(got);
+            }
+            assert_eq!(wrong, 0, "{snr_db} dB: a repair produced a different message");
+            assert!(
+                repaired >= floor && repaired > plain,
+                "{snr_db} dB at {rate:.0} sps: plain {plain}/{N}, with repair {repaired}/{N}"
+            );
+            eprintln!(
+                "{snr_db} dB at {rate:.0} sps: plain {plain}/{N}, with repair {repaired}/{N}"
+            );
+        }
+    }
+
+    /// Complex Gaussian noise of a given mean power, deterministically: there
+    /// is no `rand` in this tree.
+    struct Gauss(u64);
+
+    impl Gauss {
+        fn uniform(&mut self) -> f64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            ((self.0 >> 11) as f64 + 0.5) / (1u64 << 53) as f64
+        }
+
+        fn next(&mut self, power: f32) -> Complex32 {
+            let r = (-f64::from(power) * self.uniform().ln()).sqrt();
+            let th = std::f64::consts::TAU * self.uniform();
+            Complex32::new((r * th.cos()) as f32, (r * th.sin()) as f32)
+        }
     }
 
     /// A short reply is 56 bits, and the length comes from the first five —
