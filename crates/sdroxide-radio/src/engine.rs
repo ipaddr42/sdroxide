@@ -50,6 +50,7 @@ use sdroxide_types::{
 use sdroxide_vdl2::{Vdl2Action, Vdl2Controller};
 use sdroxide_wxsat::WxsatLane;
 
+use crate::backlog::BacklogGuard;
 use crate::recorder::{Recorder, RecorderFault, RecordingChannels};
 use crate::voice::VoiceKeyer;
 use crate::{Complex32, ControlUpdate, IqSource};
@@ -181,6 +182,69 @@ fn span_fraction(
     let lo = (center_hz - span_hz / 2.0 - base) / full_span_hz;
     (lo, lo + span_hz / full_span_hz)
 }
+
+/// How many places a band's stack cycles through in the plain modes.
+const BAND_STACK_DEPTH: usize = 3;
+
+/// Trim a band's stack, newest first, to [`BAND_STACK_DEPTH`] entries in the
+/// plain modes (SSB, CW, AM, FM …), which a band press cycles through in any
+/// mode, and beside them the newest entry of each mode with its own panel,
+/// which is recalled only in that mode. A digital entry used to take one of the
+/// three places, and cycling in SSB or CW then had two (#954).
+fn trim_band_stack(stack: &mut Vec<BandStackEntry>) {
+    let mut plain = 0;
+    let mut panels: Vec<Mode> = Vec::new();
+    stack.retain(|e| {
+        if !e.mode.has_bottom_panel() {
+            plain += 1;
+            plain <= BAND_STACK_DEPTH
+        } else if panels.contains(&e.mode) {
+            false
+        } else {
+            panels.push(e.mode);
+            true
+        }
+    });
+}
+
+/// Store `cur`, where the operator is, into the entry of `stack` in use (the
+/// first one `recallable` picks), and return where it now is.
+///
+/// While the stack has room, the entry as it was recalled stays as well, at the
+/// far end: tuning about a band and pressing its button builds up its three
+/// places, rather than only ever rewriting the one in use, which left a stack
+/// as deep as the number of times the band had been left from somewhere new
+/// (#954). A dial moved onto another entry's leaves one place, not two.
+fn store_in_use(
+    stack: &mut Vec<BandStackEntry>,
+    cur: BandStackEntry,
+    recallable: impl Fn(&BandStackEntry) -> bool,
+) -> usize {
+    let same = |e: &BandStackEntry| (e.freq_hz - cur.freq_hz).abs() < 1.0;
+    match stack.iter().position(&recallable) {
+        Some(i) => {
+            let left = std::mem::replace(&mut stack[i], cur);
+            if !same(&left) {
+                stack.push(left);
+            }
+            let mut k = 0;
+            stack.retain(|e| {
+                let keep = k == i || !same(e);
+                k += 1;
+                keep
+            });
+        }
+        None => stack.insert(0, cur),
+    }
+    trim_band_stack(stack);
+    stack.iter().position(same).unwrap_or(0)
+}
+
+/// The receive panadapter keeps its noise at the brightness a transform of
+/// this many points over the whole front end would give it — the FFT size the
+/// display starts with — however finely it is really resolving. See
+/// [`SpectrumAnalyzer::set_noise_ref_hz`].
+const NOISE_REF_FFT: f64 = 4096.0;
 
 /// How many transforms a waterfall row is built from, when there are enough to
 /// choose. More than one so a signal straddling a window boundary is still seen
@@ -639,13 +703,13 @@ pub struct EngineConfig {
     /// Which radio is on FreeDV, shared like `tx_gate`. `None` (the default,
     /// and every single-radio start): this engine's own mode is the answer.
     pub rade_watch: Option<Arc<crate::RadeWatch>>,
-    /// The station's external T/R switch, shared like `tx_gate` — the relay
-    /// that grounds the SDR's antenna while anything in this process is on the
-    /// air. `None` (the default) switches nothing.
+    /// This radio's external T/R switch — the relay module that grounds its
+    /// SDR's antenna and switches its band filters while it transmits. `None`
+    /// (the default) switches nothing.
     ///
-    /// Shared rather than per-engine because the relay is in the antenna line,
-    /// not in a front end: whichever radio keys, the same contacts have to
-    /// throw, and they must not open while another one is still transmitting.
+    /// One per radio, never shared: a module belongs to exactly one radio and
+    /// follows only that radio's dials and key-downs (see
+    /// [`crate::tr_switch::RelayClaim`]).
     pub tr_switch: Option<Arc<crate::TrSwitch>>,
 }
 
@@ -735,6 +799,124 @@ fn ensure_dfnr(slot: &mut Option<Box<DeepFilterNr>>, failed: &mut bool) {
             *failed = true;
         }
     }
+}
+
+/// Voili (Inworld Voice Isolator) in one NR site: built on first use, which
+/// starts fetching (once) and loading the model on a thread of its own, so
+/// the engine thread never waits for it. A build without the `voili` feature
+/// carries nothing here, and every call reports Voili unavailable.
+///
+/// When it fails (no GPU, a download that did not finish, a GPU too slow for
+/// realtime) [`Self::take_failure`] says so once, and the engine moves the
+/// receiver to RNNoise, so the NR picker shows what is really running.
+#[derive(Default)]
+struct VoiliSlot {
+    #[cfg(feature = "voili")]
+    nr: Option<Box<sdroxide_dsp::VoiliNr>>,
+    /// The failure has been handed to the engine, so it is handed over once.
+    #[cfg(feature = "voili")]
+    reported: bool,
+}
+
+impl VoiliSlot {
+    /// Point Voili at `level` (building it if needed), clearing its stream
+    /// when the engine was switched to it.
+    #[allow(unused_variables)]
+    fn select(&mut self, level: NrLevel, switched: bool) {
+        #[cfg(feature = "voili")]
+        {
+            // Picked again after it failed (offline, a broken download): start
+            // over, rather than staying on the stand-in until a restart.
+            if switched
+                && self
+                    .nr
+                    .as_ref()
+                    .is_some_and(|nr| matches!(nr.state(), sdroxide_dsp::VoiliState::Fehler(_)))
+            {
+                self.nr = None;
+                self.reported = false;
+            }
+            let nr = self
+                .nr
+                .get_or_insert_with(|| Box::new(sdroxide_dsp::VoiliNr::new(voili_model_dir())));
+            if switched {
+                nr.reset();
+            }
+            nr.set_original(level.voice_original());
+        }
+    }
+
+    /// Filter `audio` if Voili is ready; `false` while it is fetched or loaded
+    /// and where it cannot run, so the caller runs its stand-in.
+    #[allow(unused_variables)]
+    fn process(&mut self, rate: f64, audio: &mut [f32]) -> bool {
+        #[cfg(feature = "voili")]
+        if let Some(nr) = self.nr.as_mut() {
+            match nr.state() {
+                sdroxide_dsp::VoiliState::Bereit => {}
+                // Fetching or loading: the stand-in runs meanwhile, without
+                // Voili's delay. Failed: the same, until the engine has moved
+                // the receiver off Voice ([`Self::take_failure`]).
+                _ => return false,
+            }
+            nr.set_rate(rate);
+            nr.process(audio);
+            return true;
+        }
+        false
+    }
+
+    /// Why it stopped, once per failure; `None` while it is fetching, loading
+    /// or running.
+    fn take_failure(&mut self) -> Option<String> {
+        #[cfg(feature = "voili")]
+        if !self.reported
+            && let Some(sdroxide_dsp::VoiliState::Fehler(e)) = self.nr.as_ref().map(|nr| nr.state())
+        {
+            self.reported = true;
+            warn!("Voice noise reduction (Voili) stopped: {e}");
+            return Some(e);
+        }
+        None
+    }
+
+    /// Why Voice can never run in this build, if it cannot. With the feature
+    /// it is always worth a try: picking it again after a failure starts over
+    /// ([`Self::select`]), and a new failure is reported like the first.
+    fn unavailable(&self) -> Option<String> {
+        #[cfg(feature = "voili")]
+        {
+            None
+        }
+        #[cfg(not(feature = "voili"))]
+        {
+            Some("this build has no Voice engine (built without the voili feature)".into())
+        }
+    }
+}
+
+/// Where Voili keeps the model it fetched: the cache directory, beside but not
+/// inside the configuration (233 MB the operator need not back up).
+#[cfg(feature = "voili")]
+fn voili_model_dir() -> std::path::PathBuf {
+    sdroxide_config::model_dir().unwrap_or_else(|_| std::env::temp_dir().join("sdroxide-models"))
+}
+
+/// Whether Voili's model still has to be fetched, for the notice on selecting it.
+fn voili_needs_download() -> bool {
+    #[cfg(feature = "voili")]
+    {
+        !voili_model_dir().join(sdroxide_voili_model_file()).exists()
+    }
+    #[cfg(not(feature = "voili"))]
+    {
+        false
+    }
+}
+
+#[cfg(feature = "voili")]
+fn sdroxide_voili_model_file() -> &'static str {
+    "denoiser_realtime.safetensors"
 }
 
 /// Whether this host can run DeepFilterNet at all, building the model to find
@@ -866,6 +1048,8 @@ struct RxChain {
     /// once a load has failed, so a broken model is not retried every block.
     dfnr: Option<Box<DeepFilterNr>>,
     dfnr_failed: bool,
+    /// Voili, built on first selection.
+    voili: VoiliSlot,
     nr_level: NrLevel,
     channel_buf: Vec<Complex32>,
     audio_buf: Vec<f32>,
@@ -944,6 +1128,7 @@ impl RxChain {
             nnr: NeuralNr::new(),
             dfnr: None,
             dfnr_failed: false,
+            voili: VoiliSlot::default(),
             nr_level: NrLevel::Off,
             channel_buf: Vec::new(),
             audio_buf: Vec::new(),
@@ -1015,6 +1200,7 @@ impl RxChain {
             d.set_stereo_enabled(stereo_allowed(rx));
             d.set_fm_decrackle(rx.fm_decrackle, rx.fm_deemph, rx.fm_decrackle_dip);
             d.set_sam_sideband(rx.sam_sideband, rx.sam_mrc_tau_s);
+            d.set_sam_mem_boost(rx.sam_mem_boost);
         }
         let audio_rate =
             self.demod.as_ref().map(|d| d.audio_rate()).unwrap_or_else(|| self.ddc.out_rate());
@@ -1062,6 +1248,7 @@ impl RxChain {
         demod.set_stereo_enabled(stereo_allowed(rx));
         demod.set_fm_decrackle(rx.fm_decrackle, rx.fm_deemph, rx.fm_decrackle_dip);
         demod.set_sam_sideband(rx.sam_sideband, rx.sam_mrc_tau_s);
+        demod.set_sam_mem_boost(rx.sam_mem_boost);
         let stereo = demod.take_side(&mut self.side_buf);
         // The decoder's tap, taken *before* the AGC.
         //
@@ -1197,6 +1384,7 @@ impl RxChain {
                     let (over, floor) = now.params();
                     self.nr.set_params(over, floor);
                 }
+                Some(NrEngine::Voice) => self.voili.select(now, switched),
                 None => {}
             }
         }
@@ -1233,6 +1421,14 @@ impl RxChain {
                     self.nr2.process(&mut self.audio_buf);
                 }
                 Some(NrEngine::Spectral) => self.nr.process(&mut self.audio_buf),
+                // Until it runs (or where it cannot) RNNoise stands in, as it
+                // does for a DeepFilterNet model that would not load.
+                Some(NrEngine::Voice) => {
+                    if !self.voili.process(fs, &mut self.audio_buf) {
+                        self.nnr.set_rate(fs);
+                        self.nnr.process(&mut self.audio_buf);
+                    }
+                }
                 None => {}
             }
             // Suppression lowers the level; boost it back up per NR strength.
@@ -1449,6 +1645,15 @@ struct Pano {
     sweep_at: Instant,
     /// Sweeps finished into this panorama: the first had no pause before it.
     rows: u32,
+    /// The receiver's passband shape, learned from this panorama's slices
+    /// ([`crate::scanner::PassbandShape`]).
+    shape: crate::scanner::PassbandShape,
+    /// Doppelblick ([`crate::scanner::doppelblick`]): the centre each bin of
+    /// the sweep under way was seen from; the last plain and shifted sweeps
+    /// with theirs; each bin's log-odds of being real.
+    centers: Vec<f64>,
+    looks: [Option<(Vec<f32>, Vec<f64>)>; 2],
+    odds: Vec<f32>,
 }
 
 struct Scan {
@@ -1460,6 +1665,8 @@ struct Scan {
     /// Hardware centres a range sweep works through, and which one is up.
     slices: Vec<f64>,
     slice: usize,
+    /// A panorama's sweep under way is the shifted twin (Doppelblick).
+    shifted: bool,
     /// Channels a stepped range scan walks, and how far along it is.
     stepped: Vec<f64>,
     step_at: usize,
@@ -1513,6 +1720,8 @@ enum ScanTarget {
 /// a WFM stereo broadcast; with neither, the first goes to both ears.
 struct StereoMixer {
     out: rtrb::Producer<f32>,
+    /// Keeps `out` from running late — see [`crate::backlog`].
+    backlog: BacklogGuard,
     main_q: Vec<f32>,
     sub_q: Vec<f32>,
     dropped: u64,
@@ -1607,9 +1816,10 @@ fn route_frame(route: sdroxide_types::AudioRoute, l: f32, r: f32, dual: bool) ->
 const MIXER_CAP: usize = 12_000;
 
 impl StereoMixer {
-    fn new(out: rtrb::Producer<f32>) -> Self {
+    fn new(out: rtrb::Producer<f32>, out_rate: f64) -> Self {
         StereoMixer {
             out,
+            backlog: BacklogGuard::new(out_rate),
             main_q: Vec::new(),
             sub_q: Vec::new(),
             dropped: 0,
@@ -1728,9 +1938,11 @@ impl StereoMixer {
         }
 
         if n > 0 {
-            if self.out.slots() >= n * 2 {
+            let queued = (self.out.buffer().capacity() - self.out.slots()) / 2;
+            let skip = self.backlog.frames_to_skip(queued, n);
+            if self.out.slots() >= (n - skip) * 2 {
                 let g = if self.tx_muted { 0.0 } else { self.duck * self.trim };
-                for i in 0..n {
+                for i in skip..n {
                     // Clamped because `trim` may be above unity, and a sample
                     // past full scale does not merely distort: the conversion
                     // to a device's own sample format is free to wrap it, and a
@@ -2627,11 +2839,31 @@ impl ZoomLane {
         let offset_hz = center_hz - dev_center_hz;
         ddc.set_offset_hz(offset_hz);
         let rate_hz = ddc.out_rate();
-        // How much signal one transform looks at — set by what is on screen and
-        // not by how many columns are drawing it, which is the whole of issue
-        // #302. The rest of `fft` is zero padding, so the trace still has a
-        // point per column.
         let window = analysis_window(fft, rate_hz, view_span_hz);
+        let analyzer = Self::build_lane_analyzer(fft, window, rate_hz, avg_tc, rows_per_sec);
+        ZoomLane {
+            ddc,
+            analyzer,
+            center_hz,
+            rate_hz,
+            in_rate_hz,
+            decim,
+            offset_hz,
+            buf: Vec::new(),
+        }
+    }
+
+    /// The lane's analyser. How much signal one transform looks at (`window`)
+    /// is set by what is on screen and not by how many columns are drawing it,
+    /// which is the whole of issue #302. The rest of `fft` is zero padding, so
+    /// the trace still has a point per column.
+    fn build_lane_analyzer(
+        fft: usize,
+        window: usize,
+        rate_hz: f64,
+        avg_tc: f32,
+        rows_per_sec: f64,
+    ) -> SpectrumAnalyzer {
         // The same rule the device-wide lane uses, and asked about the window
         // rather than the transform: the hop is a step through the *signal*.
         // At the rates a zoom lane runs at it returns the eighth-hop this used
@@ -2643,16 +2875,27 @@ impl ZoomLane {
         // LO leakage, so the usual spike suppression would punch a hole through
         // whatever they had centred.
         analyzer.set_dc_suppress(false);
-        ZoomLane {
-            ddc,
-            analyzer,
-            center_hz,
-            rate_hz,
-            in_rate_hz,
-            decim,
-            offset_hz,
-            buf: Vec::new(),
+        analyzer
+    }
+
+    /// Give the lane the analysis window `view_span_hz` calls for.
+    ///
+    /// One decimation step covers about a factor of two of zoom, and the window
+    /// that suits one end of it is not the one that suits the other. Left as it
+    /// was built, the resolution on screen depended on the side the operator had
+    /// come from: coarse zooming in, twice as fine zooming back out.
+    ///
+    /// The filters stay. Only the analyser is replaced, and only when the window
+    /// really changes — a pan keeps the span and so keeps the lane.
+    fn rewindow(&mut self, view_span_hz: f64, avg_tc: f32, rows_per_sec: f64) {
+        let fft = self.analyzer.fft_size();
+        let window = analysis_window(fft, self.rate_hz, view_span_hz);
+        if window == self.analyzer.window_len() {
+            return;
         }
+        let mut next = Self::build_lane_analyzer(fft, window, self.rate_hz, avg_tc, rows_per_sec);
+        next.seed_from(&self.analyzer, (0.0, 1.0));
+        self.analyzer = next;
     }
 
     /// Whether this lane is the one `want` asks for, on a front end streaming
@@ -2902,6 +3145,12 @@ struct Engine {
     tx_live_pace: LivePacer,
     tx: Option<TxChain>,
     tx_active: bool,
+    /// A fresh external antenna-tuner request for an RF carrier.
+    atu_rf_requested: bool,
+    /// The ATU owns the transmitter from accepted command through terminal status.
+    atu_operation_active: bool,
+    /// A band change waiting for the ATU to be safely taken out of circuit.
+    atu_band_bypass_pending: bool,
     /// The loudest the microphone got this over, and how many blocks of it were
     /// modulated — see [`Engine::report_silent_microphone`].
     voice_peak: f32,
@@ -2912,8 +3161,11 @@ struct Engine {
     /// The transceiver in front of us is transmitting on its own — someone has
     /// their hand on its microphone. See [`ControlUpdate::RigTx`]: this engine
     /// is not driving that over and must not try to, so nothing here keys, and
-    /// nothing here modulates. It only watches.
+    /// no CAT key/unkey is sent. Host voice is fed only if the source confirms
+    /// its selected modulation input accepts it.
     rig_tx: bool,
+    /// Whether the radio's own PTT is followed (`CatConfig::external_ptt`).
+    allow_external_ptt: bool,
     /// ELAD only: mute the speakers for an over keyed at the radio itself
     /// (`CatConfig::elad_mute_on_radio_ptt`, the MIC A chip right of REC when
     /// off). Read live, so the chip needs no reopen.
@@ -2929,6 +3181,7 @@ struct Engine {
     /// The receive socket the transverter port moved off, put back when the
     /// dial leaves the row.
     xvtr_prev_ant: Option<String>,
+    rig_audio_active: bool,
     /// The transmit frequency the source has already been told, so
     /// [`Self::push_tx_freq`] only speaks when it moves.
     tx_freq_told: Option<f64>,
@@ -3042,6 +3295,7 @@ struct Engine {
     audio_nnr: NeuralNr,
     audio_dfnr: Option<Box<DeepFilterNr>>,
     audio_dfnr_failed: bool,
+    audio_voili: VoiliSlot,
     audio_nr_level: NrLevel,
     /// Digital-mode engine (slotted FT8/FT4 or continuous PSK/RTTY), present
     /// only while a digital mode is active.
@@ -3353,6 +3607,10 @@ struct Engine {
     wide_from_pano: bool,
     /// Seconds between the last two panorama rows — what paces their scale.
     pano_row_s: f32,
+    /// Whether the front end is holding its receive gain for a panorama
+    /// ([`IqSource::hold_rx_gain`]), so the engine knows there is something to
+    /// let go of. False on a front end that had nothing to hold.
+    gain_held: bool,
     /// Scratch for the sweep's spectrum read, kept so a scan allocates nothing
     /// per slice.
     scan_db: Vec<f32>,
@@ -3627,14 +3885,15 @@ struct Engine {
     /// connected then — a reconnect is told the band again.
     amp_band_told: Option<sdroxide_types::Band>,
     amp_was_connected: bool,
-    /// The external T/R switch's config as persisted (`relay.json`), announced
-    /// in the station bundle the way the rotator's is.
+    /// This radio's T/R switch config as persisted (its scope's `relay.json`),
+    /// announced in the station bundle the way the rotator's is.
     relay_cfg: sdroxide_types::RelayConfig,
-    /// The switch itself, shared with every other engine. The driver behind it
-    /// is built by the primary engine only — one station, one antenna line —
-    /// but every engine publishes into it, because any of them keying is the
-    /// station being on the air.
+    /// This radio's own switch. Every radio has one; the module behind it is
+    /// this radio's alone (see `relay_claim`).
     tr_switch: Option<Arc<crate::TrSwitch>>,
+    /// This radio's hold on the module it drives, so no other radio can open
+    /// it. Released when replaced or when the engine goes away.
+    relay_claim: Option<crate::tr_switch::RelayClaim>,
     /// What was last told to the clients, so a status only goes out when it
     /// changed.
     relay_last_status: Option<sdroxide_types::RelayStatus>,
@@ -3693,6 +3952,10 @@ struct Engine {
     /// Whether the Hermes-Lite 2's PA was last on or off on each band — see
     /// [`sdroxide_config::Session::band_pa`] and [`Engine::follow_band_pa`].
     band_pa: sdroxide_config::BandPa,
+    /// The configured Hermes-Lite 2 PA setting (`HpsdrConfig::pa_enable`), for
+    /// a band with no choice of its own. Held here because
+    /// [`Engine::follow_band_pa`] runs every tick.
+    hl2_pa_default: bool,
     /// The [`gain_slot`] the dial was in at the last check.
     gain_slot_seen: String,
     /// Whether gains follow the band —
@@ -3978,10 +4241,14 @@ impl Qo100AutoStop {
     fn notice(self) -> &'static str {
         match self {
             Qo100AutoStop::NotConverging => {
-                "QO-100 auto-correct switched off: the offset is being written but the beacon is                  not moving. If this station has a transverter row covering 10489.750 MHz, check                  that it is the one being corrected; otherwise check that the receiver reopens."
+                "QO-100 auto-correct switched off: the offset is being written but the beacon is \
+                 not moving. If this station has a transverter row covering 10489.750 MHz, check \
+                 that it is the one being corrected; otherwise check that the receiver reopens."
             }
             Qo100AutoStop::Runaway => {
-                "QO-100 auto-correct switched off: it has moved the converter offset further than                  any LNB should need. The offset it has written is unlikely to be right — check                  Settings ▸ Radio ▸ Converter."
+                "QO-100 auto-correct switched off: it has moved the converter offset further than \
+                 any LNB should need. The offset it has written is unlikely to be right — check \
+                 Settings ▸ Radio ▸ Converter."
             }
         }
     }
@@ -4503,7 +4770,7 @@ fn engine_thread(
     let (main, mixer, audio_out_rate, audio_resampler) = match engine_cfg.audio {
         Some(audio) if audio_mode => {
             let rs = MonoResampler::new(radio_fs, audio.out_rate);
-            (None, Some(StereoMixer::new(audio.producer)), audio.out_rate, rs)
+            (None, Some(StereoMixer::new(audio.producer, audio.out_rate)), audio.out_rate, rs)
         }
         Some(audio) => {
             let chain = RxChain::new(
@@ -4513,7 +4780,12 @@ fn engine_thread(
                 state.active_freq_hz(),
             );
             info!(channel_rate = chain.ddc.out_rate(), out_rate = audio.out_rate, "audio chain up");
-            (Some(chain), Some(StereoMixer::new(audio.producer)), audio.out_rate, None)
+            (
+                Some(chain),
+                Some(StereoMixer::new(audio.producer, audio.out_rate)),
+                audio.out_rate,
+                None,
+            )
         }
         None => (None, None, 48_000.0, None),
     };
@@ -4709,14 +4981,20 @@ fn engine_thread(
         tx_live_pace: LivePacer::default(),
         tx: None,
         tx_active: false,
+        atu_rf_requested: false,
+        atu_operation_active: false,
+        atu_band_bypass_pending: false,
         voice_peak: 0.0,
         voice_blocks: 0,
         hw_ptt: false,
         rig_tx: false,
+        allow_external_ptt: radio_cfg.cat.external_ptt == sdroxide_types::ExternalPtt::Allow,
+        hl2_pa_default: radio_cfg.hpsdr.pa_enable,
         elad_mute_rig_tx: radio_cfg.cat.elad_mute_on_radio_ptt,
         elad_hear_own_tx: radio_cfg.elad.hear_own_tx,
         xvtr_port_applied: false,
         xvtr_prev_ant: None,
+        rig_audio_active: false,
         tx_freq_told: None,
         drive_trim_db: 0.0,
         drive_trim: radio_cfg.tx_drive_trim.clone(),
@@ -4774,6 +5052,7 @@ fn engine_thread(
         audio_nnr: NeuralNr::new(),
         audio_dfnr: None,
         audio_dfnr_failed: false,
+        audio_voili: VoiliSlot::default(),
         audio_nr_level: NrLevel::Off,
         digi: None,
         digi_config,
@@ -4874,6 +5153,7 @@ fn engine_thread(
         pano: None,
         wide_from_pano: false,
         pano_row_s: 0.1,
+        gain_held: false,
         scan_db: Vec::new(),
         audio_level: 0.0,
         wsjtx: None,
@@ -4975,6 +5255,7 @@ fn engine_thread(
         amp_was_connected: false,
         relay_cfg: sdroxide_types::RelayConfig::default(),
         tr_switch: engine_cfg.tr_switch.clone(),
+        relay_claim: None,
         relay_last_status: None,
         relay_pending: false,
         relay_lead_capped: false,
@@ -5105,16 +5386,13 @@ fn engine_thread(
     if engine.primary {
         engine.sync_amp();
     }
-    engine.relay_cfg = sdroxide_config::load_relay_config();
     // Received pictures to an FTP server. Every engine uploads what it
     // receives itself; the settings are the station's.
     engine.picup_cfg = sdroxide_config::load_picture_upload_config();
     engine.picup.set_config(engine.picup_cfg.clone());
-    // One station, one antenna line: only the primary engine opens the switch.
-    // Every engine still publishes into it — see `Engine::poll_tr_switch`.
-    if engine.primary {
-        engine.sync_relay();
-    }
+    engine.relay_cfg = engine.store.load_relay_config();
+    // Every radio opens its own switch, if it has one configured.
+    engine.sync_relay();
     // Seed clients with the whole station configuration up front, for the same
     // reason as the operator config above: a settings dialog that has not been
     // told what the station is set to would show defaults, and applying those
@@ -5293,6 +5571,7 @@ fn engine_thread(
         // owned actions to avoid borrowing `engine.digi` and `engine` at once.
         engine.poll_digi();
         engine.poll_voice();
+        engine.poll_voili();
         engine.poll_tx_test();
         engine.poll_skimmer();
         engine.poll_ism();
@@ -5326,9 +5605,12 @@ fn engine_thread(
         engine.poll_reconnect();
         engine.poll_playback();
 
-        if engine.tx_active {
+        engine.sync_rig_tx_audio();
+        if engine.tx_active || engine.rig_audio_active {
             // Blocking TX write paces this loop at ~10 ms per block.
-            if let Err(e) = engine.tx_block() {
+            let written =
+                if engine.rig_audio_active { engine.tx_block_audio() } else { engine.tx_block() };
+            if let Err(e) = written {
                 let _ = engine.event_tx.send(RadioEvent::ConnectionLost(e.to_string()));
                 // Unkey on the way out. This thread is the only thing that ever
                 // calls `tx_end`, so returning without it leaves the
@@ -5339,8 +5621,10 @@ fn engine_thread(
                 // no `tx_write`) turned a refused over into a stuck one.
                 // Best-effort by necessity: the failure being reported may well
                 // be the same link this has to travel over.
-                if let Err(e) = engine.source.tx_end() {
-                    warn!("could not unkey after a transmit failure: {e}");
+                if engine.tx_active {
+                    if let Err(e) = engine.source.tx_end() {
+                        warn!("could not unkey after a transmit failure: {e}");
+                    }
                 }
                 // Same as the controller-gone exit: a dead engine must not
                 // keep the station interlock, nor the T/R switch.
@@ -5881,8 +6165,21 @@ impl RigDigest {
     }
 }
 
+/// Where the ADS-B decoders keep the station's learned range: one file in
+/// the config folder, shared by every radio, since they all look at the same
+/// sky from the same place.
+fn adsb_prior_file() -> Option<std::path::PathBuf> {
+    sdroxide_config::config_dir().ok().map(|d| d.join("adsb-prior.txt"))
+}
+
 impl Drop for Engine {
     fn drop(&mut self) {
+        // Hand the device back before anything else. The source's own `Drop`
+        // does it too, but only after the uploads, saves and joins below, some
+        // of which wait on a network: a program closed and opened again in the
+        // meantime found an exclusively-claimed receiver still "in use"
+        // (from sdroxide-brown).
+        self.source.release();
         // A picture held for its FSK ID goes now rather than not at all, and
         // the web page is told the station has gone (QSSTV's offline marker).
         // Bounded: closing never waits more than a few seconds on a server.
@@ -6397,8 +6694,15 @@ impl Engine {
             }
             Some(want) => match self.zoom.as_mut() {
                 // The same lane: the window, the front end, or both may have
-                // moved under it, and re-pointing is all either needs.
-                Some(z) if z.serves(want, in_rate) => z.aim(want.0, dev_center),
+                // moved under it, and re-pointing is all that takes. A zoom
+                // inside the lane's step may also call for another analysis
+                // window.
+                Some(z) if z.serves(want, in_rate) => {
+                    z.aim(want.0, dev_center);
+                    if let Some((lo, hi)) = self.cfg.viewport {
+                        z.rewindow(hi - lo, self.cfg.avg_tc, f64::from(self.cfg.rows()));
+                    }
+                }
                 _ => {
                     let fft = zoom_lane_fft(self.cfg.bins());
                     // The window the client is actually looking at, which is
@@ -6590,6 +6894,7 @@ impl Engine {
                     let (over, floor) = nr_level.params();
                     self.audio_nr.set_params(over, floor);
                 }
+                Some(NrEngine::Voice) => self.audio_voili.select(nr_level, switched),
                 None => {}
             }
         }
@@ -6622,6 +6927,12 @@ impl Engine {
                     self.audio_nr2.process(&mut self.audio_re);
                 }
                 Some(NrEngine::Spectral) => self.audio_nr.process(&mut self.audio_re),
+                Some(NrEngine::Voice) => {
+                    if !self.audio_voili.process(fs, &mut self.audio_re) {
+                        self.audio_nnr.set_rate(fs);
+                        self.audio_nnr.process(&mut self.audio_re);
+                    }
+                }
                 None => {}
             }
             // Suppression lowers the level; boost it back up per NR strength.
@@ -6904,6 +7215,17 @@ impl Engine {
                 }
             }
             ControlUpdate::Ptt(closed) => self.apply_hw_ptt(closed),
+            ControlUpdate::AtuState { rf_requested, operation_active } => {
+                if self.source.reports_atu_operation_state() {
+                    let changed = self.atu_rf_requested != rf_requested
+                        || self.atu_operation_active != operation_active;
+                    self.atu_rf_requested = rf_requested;
+                    self.atu_operation_active = operation_active;
+                    if changed {
+                        self.sync_tx_state();
+                    }
+                }
+            }
             // An over the operator started at the radio. Recorded, never
             // answered: see [`ControlUpdate::RigTx`] for why keying along with
             // it would talk over the person holding the microphone.
@@ -7275,11 +7597,62 @@ impl Engine {
     /// there and then, rather than being missed.
     fn poll_band_change(&mut self) {
         let band = self.state.band;
-        // Every tick, not only on a change: it costs a lookup, and a PA switch
-        // that missed its band change (a source swap, a reconnect, a state
-        // published before the band was noticed) corrects itself on the next.
+        let changed = std::mem::replace(&mut self.band_seen, band) != band;
+
+        // A tuner match belongs to the band on which it was found. Take the
+        // tuner out of circuit on a band change, using the same source command
+        // and operation interlock as the operator's Bypass control. If the
+        // radio is transmitting or another ATU operation is still running,
+        // retain the request and retry on a later poll.
+        if changed
+            && self.source.reports_atu_operation_state()
+            && self.caps.has_atu
+            && (self.state.atu.enabled
+                || matches!(
+                    self.state.atu.status,
+                    sdroxide_types::AtuStatus::Tuned | sdroxide_types::AtuStatus::Tuning
+                ))
+        {
+            self.atu_band_bypass_pending = true;
+        }
+        if self.atu_band_bypass_pending {
+            if !self.source.reports_atu_operation_state() || !self.caps.has_atu {
+                self.atu_band_bypass_pending = false;
+            } else if !self.tx_active
+                && !self.rig_tx
+                && !self.state.tx.ptt
+                && !self.state.tx.tune
+                && !self.digi_tx
+                && !self.atu_operation_active
+                && !self.atu_rf_requested
+                && self.state.atu.status != sdroxide_types::AtuStatus::Tuning
+            {
+                if self.state.atu.enabled {
+                    match self.source.atu_bypass() {
+                        Ok(()) => self.atu_operation_active = true,
+                        Err(e) => {
+                            warn!(
+                                "automatically bypassing the antenna tuner after a band change: {e}"
+                            );
+                            self.notice(&format!(
+                                "The antenna tuner could not be bypassed after the band change: {e}"
+                            ));
+                        }
+                    }
+                }
+                // Do not repeat a rejected command every engine tick. The
+                // tuner state will be refreshed normally and a later band
+                // change can request another bypass.
+                self.atu_band_bypass_pending = false;
+            }
+        }
+
+        // Every tick, not only on a change: a PA switch that missed its band
+        // change (a source swap, a reconnect, or an earlier state publication)
+        // corrects itself on the next poll.
         self.follow_band_pa(band);
-        if std::mem::replace(&mut self.band_seen, band) == band {
+
+        if !changed {
             return;
         }
         // The antenna first, and outside the WSPR exemption below: a beam that
@@ -7490,6 +7863,12 @@ impl Engine {
                     self.spots.reporter_rx_presence(snr_db.round().clamp(-128.0, 127.0) as i32);
                 }
                 DigiAction::KeyTx => {
+                    // An active external ATU owns the transmitter.
+                    // Ignore digital key-downs until its request ends.
+                    if self.atu_tx_interlocked() {
+                        return;
+                    }
+
                     // Key up via the normal PTT path so the safety rails apply.
                     self.digi_tx = true;
                     self.state.tx.ptt = true;
@@ -7592,6 +7971,17 @@ impl Engine {
                 // rails to hang off, so it is claimed here and held for as long
                 // as the message takes.
                 DigiAction::SendCw { text, seconds } => {
+                    // The external ATU owns the transmitter.
+                    // Do not allow a radio-keyed CW message to start during tuning.
+                    if self.atu_tx_interlocked() {
+                        warn!("CW refused: external ATU operation is active");
+                        self.notice("transmit refused — external ATU operation is active");
+                        if let Some(d) = self.digi.as_mut() {
+                            d.abort_tx();
+                        }
+                        return;
+                    }
+
                     if self.tx_gate.as_ref().is_some_and(|g| !g.try_acquire(self.instance)) {
                         let msg = match self.tx_gate.as_ref().and_then(|g| g.holder()) {
                             Some(id) => format!("radio {} is on the air", id + 1),
@@ -8837,6 +9227,15 @@ impl Engine {
     /// The receiver's panadapter frame — see [`Engine::make_spectrum_frame`].
     fn make_rx_frame(&mut self) -> SpectrumFrame {
         let bins = self.cfg.bins();
+        // One reference for the lanes a zoom moves between, so the noise keeps
+        // its brightness as their resolutions change. Not the channel
+        // analyser's (the digital waterfall keeps the levels it was given) and
+        // not the TX monitor's, which unsets it again.
+        let noise_ref = Some(self.analyzer_rate() / NOISE_REF_FFT);
+        self.analyzer.set_noise_ref_hz(noise_ref);
+        if let Some(z) = self.zoom.as_mut() {
+            z.analyzer.set_noise_ref_hz(noise_ref);
+        }
         if self.audio_mode {
             // Zoomed inside the rig's own passband: its audio resolves that
             // window by two orders of magnitude more than its scope can, so it
@@ -8994,6 +9393,8 @@ impl Engine {
             self.tx_analyzer.make_frame(dial, TX_MONITOR_RATE, mf, mc, bins, Some(vp))
         } else {
             // Wideband IQ: the upconverted TX sits at `tx_center_hz` in the full span.
+            // Drawn over the monitor's own levels, not the receive picture's.
+            self.analyzer.set_noise_ref_hz(None);
             self.analyzer.make_frame(self.tx_center_hz, self.state.sample_rate, mf, mc, bins, None)
         };
         // Report the real range so the panadapter's dB axis is unchanged; the
@@ -9104,7 +9505,14 @@ impl Engine {
                 } else if (self.state.center_hz - want).abs() >= 0.5 {
                     // Not `follow_dial`, which moves the front end only once the
                     // dial has left its span. This is a request to move it.
-                    self.retune_for_vfo(dial);
+                    // The window goes where it was sent, so the centre is
+                    // `want` itself, not what `lo_centre_for` would pick to
+                    // keep the dial behind its preselector filter (#310).
+                    if self.can_tune(want) && self.retune_named(want, dial) {
+                        self.good_vfo_hz = dial;
+                    } else {
+                        self.retune_for_vfo(dial);
+                    }
                 }
                 self.update_tuning();
             }
@@ -9308,7 +9716,23 @@ impl Engine {
                         fallback.label()
                     ))));
                     fallback
+                } else if level.engine() == Some(NrEngine::Voice)
+                    && let Some(why) = self.audio_voili.unavailable()
+                {
+                    let fallback = level.with_engine(NrEngine::Rnn);
+                    let _ = self.event_tx.send(RadioEvent::Notice(Some(format!(
+                        "Voice cannot run here ({why}) — using NR {} instead",
+                        fallback.label()
+                    ))));
+                    fallback
                 } else {
+                    if level.engine() == Some(NrEngine::Voice) && voili_needs_download() {
+                        let _ = self.event_tx.send(RadioEvent::Notice(Some(
+                            "Voice: fetching the model once (233 MB, Inworld Voice Isolator, \
+                             huggingface.co/inworld/voice-isolator); RNNoise stands in until it is ready"
+                                .into(),
+                        )));
+                    }
                     level
                 };
                 self.state.rx[rx.index()].noise_reduction = level;
@@ -9340,6 +9764,16 @@ impl Engine {
                     p.sam_sideband = Some(sideband);
                     p.sam_mrc_tau_s = Some(tau_s);
                 });
+            }
+            SetSamMemBoost { rx, boost } => {
+                let (lo, hi) = sdroxide_types::SAM_MEM_BOOST_RANGE;
+                let boost = if boost.is_finite() {
+                    boost.clamp(lo, hi)
+                } else {
+                    sdroxide_types::SAM_MEM_DEFAULT_BOOST
+                };
+                self.state.rx[rx.index()].sam_mem_boost = boost;
+                self.remember_mode_setting(rx, |p| p.sam_mem_boost = Some(boost));
             }
             SetHumFilter { rx, on } => {
                 self.state.rx[rx.index()].hum_filter = on;
@@ -9462,6 +9896,9 @@ impl Engine {
                     self.stop_scan(None);
                     self.set_scanning(true);
                 }
+                // The hold switched on or off under a running panorama takes
+                // effect at once.
+                self.sync_gain_hold();
                 self.save_scanner_config();
             }
             SetScanning(on) => self.set_scanning(on),
@@ -9530,6 +9967,12 @@ impl Engine {
             ToneBurst => self.fire_tone_burst(),
             SetPtt(on) => self.set_ptt(on),
             SetTune(on) => {
+                // The external ATU owns the transmitter until its request ends.
+                // Ignore operator TUNE key-downs, but always permit key-up.
+                if on && self.atu_tx_interlocked() {
+                    return;
+                }
+
                 // As with PTT, an operator TUNE takes the transmitter back.
                 self.end_tci_tx();
                 self.cancel_voice_play();
@@ -9600,7 +10043,7 @@ impl Engine {
                 // CAT/TCI rigs command output power directly; IQ sources ignore
                 // this and scale the modulated samples instead. While tuning the
                 // rig is holding the tune level, so leave it alone until unkey.
-                if !self.state.tx.tune {
+                if !self.state.tx.tune && !self.atu_rf_active() {
                     let d = self.tx_drive();
                     self.source.set_tx_drive(d as f64);
                 }
@@ -9611,7 +10054,7 @@ impl Engine {
                 self.source.set_tune_drive(self.tx_tune_level() as f64);
                 // Tuning right now: the rig's power is the tune level, so the
                 // slider takes effect without unkeying.
-                if self.state.tx.tune {
+                if self.state.tx.tune || self.atu_rf_active() {
                     self.source.set_tx_drive(self.tx_tune_level() as f64);
                 }
             }
@@ -9796,22 +10239,47 @@ impl Engine {
                 if !self.caps.has_atu {
                     return;
                 }
-                if self.tx_active {
-                    self.notice("The tuner keys the radio itself — not while transmitting.");
+                if self.tx_active
+                    || self.rig_tx
+                    || self.state.tx.ptt
+                    || self.state.tx.tune
+                    || self.digi_tx
+                {
+                    self.notice(
+                        "The antenna tuner can only be operated while the radio is receiving.",
+                    );
                     return;
                 }
                 if let Err(e) = self.source.atu_tune() {
                     warn!("starting the antenna tuner: {e}");
                     self.notice(&format!("The radio would not start its tuner: {e}"));
+                } else if self.source.reports_atu_operation_state() {
+                    // The command is accepted: acquire the interlock now,
+                    // before the next status-poll cycle can report 0xEE.
+                    self.atu_operation_active = true;
                 }
             }
             AtuBypass => {
                 if !self.caps.has_atu {
                     return;
                 }
+                if self.tx_active
+                    || self.rig_tx
+                    || self.state.tx.ptt
+                    || self.state.tx.tune
+                    || self.digi_tx
+                {
+                    self.notice(
+                        "The antenna tuner can only be operated while the radio is receiving.",
+                    );
+                    return;
+                }
                 if let Err(e) = self.source.atu_bypass() {
                     warn!("bypassing the antenna tuner: {e}");
                     self.notice(&format!("The radio would not bypass its tuner: {e}"));
+                } else if self.source.reports_atu_operation_state() {
+                    // Bypass has the same operation-wide transmit interlock.
+                    self.atu_operation_active = true;
                 }
             }
             SetAntenna { dir, name } => {
@@ -10333,6 +10801,11 @@ impl Engine {
                 }
             }
             DigiTxActive(on) => {
+                // The external ATU owns the transmitter.
+                // Refuse digital-voice key-downs, but allow key-up.
+                if on && self.atu_tx_interlocked() {
+                    return;
+                }
                 if let Some(d) = self.digi.as_mut() {
                     d.set_tx_active(on);
                 }
@@ -10346,13 +10819,21 @@ impl Engine {
                 }
             }
             CwStraight(on) => {
-                if let Some(d) = self.digi.as_mut() {
-                    d.set_straight(on);
+                // The external ATU owns the transmitter.
+                // Block straight-key closure, but always allow release.
+                if !on || !self.atu_tx_interlocked() {
+                    if let Some(d) = self.digi.as_mut() {
+                        d.set_straight(on);
+                    }
                 }
             }
             CwKey(down) => {
-                if let Some(d) = self.digi.as_mut() {
-                    d.key_down(down);
+                // The external ATU owns the transmitter.
+                // Block CW key-down, but always allow key-up.
+                if !down || !self.atu_tx_interlocked() {
+                    if let Some(d) = self.digi.as_mut() {
+                        d.key_down(down);
+                    }
                 }
             }
             SstvSetMode(mode) => {
@@ -11134,22 +11615,16 @@ impl Engine {
                 self.emit_station_config();
                 return;
             }
-            SetRelayConfig(cfg) => {
-                if let Err(e) = sdroxide_config::save_relay_config(&cfg) {
+            SetRelayConfig(mut cfg) => {
+                // The legacy tab index means nothing per radio; saving clears
+                // it, so the operator's own save ends the notice in `sync_relay`.
+                cfg.sense.radio = 0;
+                if let Err(e) = self.store.save_relay_config(&cfg) {
                     warn!("saving T/R switch config: {e}");
                 }
                 self.relay_cfg = *cfg;
-                // Whichever engine is told opens the hardware and becomes the
-                // switch's owner — *not* only the primary one.
-                //
-                // The primary opens it at startup because somebody has to and
-                // one of them has to be chosen. But a remote client is attached
-                // to one radio's session, so its `SetRelayConfig` reaches that
-                // radio and no other: gating this on `primary` would mean an
-                // operator who set the switch up from their second radio's tab
-                // saved a configuration that never opened anything. The hub
-                // holds a single driver either way, and `sync_relay` closes the
-                // old one before opening the new.
+                // This radio's own module: the configuration is saved in its
+                // scope and opened on its switch, whichever radio is primary.
                 self.sync_relay();
                 self.emit_station_config();
                 return;
@@ -11307,6 +11782,12 @@ impl Engine {
                 // an over already under way, and hearing our own overs is
                 // taken at the next key-down.
                 self.elad_hear_own_tx = cfg.elad.hear_own_tx;
+                self.allow_external_ptt =
+                    cfg.cat.external_ptt == sdroxide_types::ExternalPtt::Allow;
+                self.hl2_pa_default = cfg.hpsdr.pa_enable;
+                if !self.allow_external_ptt {
+                    self.adopt_rig_tx(false, "external PTT being disabled");
+                }
                 if self.elad_mute_rig_tx != cfg.cat.elad_mute_on_radio_ptt {
                     self.elad_mute_rig_tx = cfg.cat.elad_mute_on_radio_ptt;
                     let on = self.rig_tx;
@@ -11538,6 +12019,7 @@ impl Engine {
             // Let the device go, and any reconnect in flight with it, exactly
             // as an interface change does — a dongle held open and unread would
             // only overflow, and one claimed exclusively blocks its own return.
+            self.let_go_of_gain();
             self.source.release();
             if let Some(factory) = self.reopen.clone() {
                 let _held = factory.lock().unwrap_or_else(|e| e.into_inner());
@@ -12355,7 +12837,16 @@ impl Engine {
     /// commands the panel sends, so the dial and the lane move together exactly
     /// as they would for a click.
     fn step_hfdl_follow(&mut self, status: &mut sdroxide_types::HfdlStatus) {
-        if !(self.state.hfdl.auto_follow && self.state.hfdl.enabled) {
+        // Only while the receiver is in HFDL. The lane keeps decoding in any
+        // mode, but a hop moves the active dial, and out of HFDL that dial
+        // belongs to whatever the operator went on to listen to: a DRM station
+        // on VFO B was carried 4 654 → 3 007 → 2 941 → 21 928 kHz, one band
+        // per 100 s dwell, with the HFDL panel (and its AUTO chip) out of
+        // sight. Dropping the follow rather than holding it gives the band a
+        // fresh dwell on the way back into HFDL.
+        if !(self.state.hfdl.auto_follow && self.state.hfdl.enabled)
+            || !self.state.rx[0].mode.is_hfdl()
+        {
             self.hfdl_follow = None;
             return;
         }
@@ -12750,6 +13241,7 @@ impl Engine {
                     self.state.adsb,
                 );
                 c.set_home(self.adsb_home);
+                c.set_prior_file(adsb_prior_file());
                 c.set_feed(feed, self.beast_cfg.in_target());
                 self.adsb = Some(c);
                 self.adsb_feed = feed;
@@ -12760,6 +13252,7 @@ impl Engine {
                 let out_rate = ddc.out_rate();
                 let c = AdsbController::new(center, out_rate, self.state.adsb);
                 c.set_home(self.adsb_home);
+                c.set_prior_file(adsb_prior_file());
                 c.set_out(self.beast_srv.as_ref().map(|s| s.out()));
                 self.adsb = Some(c);
                 self.adsb_ddc = Some(ddc);
@@ -13965,6 +14458,14 @@ impl Engine {
             self.apply(Command::SetPtt(false));
             return;
         }
+        // The external ATU owns the transmitter until its request ends.
+        // Refuse TCI key-downs, but always permit the unkey path above.
+        if self.atu_tx_interlocked() {
+            if let Some(s) = self.tci_srv.as_ref() {
+                s.deny_tx();
+            }
+            return;
+        }
         // Refuse rather than interrupt: the operator, a digital-mode burst and
         // TUNE all outrank a network client.
         if !self.tci_cfg.allow_tx || self.digi_tx || self.state.tx.ptt || self.state.tx.tune {
@@ -14566,26 +15067,80 @@ impl Engine {
         }
         self.relay_pending = false;
         self.relay_last_status = None;
+        // The sense line is wired to this radio's transceiver: the module is
+        // this radio's, so whatever tab number a configuration carried over
+        // from the shared-switch days says, the edge is this engine's.
+        let mut cfg = self.relay_cfg.clone();
+        if cfg.enabled() && cfg.sense.line != sdroxide_types::SenseLine::Off && cfg.sense.radio != 0
+        {
+            // A shared switch from before switches were per radio, whose sense
+            // line was wired to the transceiver on another tab (`sense.radio`
+            // was that tab's zero-based index). It now follows this radio's
+            // key-downs alone, which on such a station is the wrong one: say
+            // so rather than ground the wrong antenna quietly.
+            let why = format!(
+                "the T/R switch is now per radio: this one was set up for the transmitter on \
+                 radio tab {} and now follows this radio only — set it up on that radio's \
+                 Settings → Radio tab instead",
+                cfg.sense.radio + 1
+            );
+            warn!("T/R switch: {why}");
+            self.notice(&why);
+        }
+        cfg.sense.radio = self.instance;
         // Close the old one *first*. Its thread owns a serial port or a device
         // node, and the new configuration is very often the same one with a
         // number changed — so opening before closing would have this engine
         // race itself for its own hardware. Also the moment the contacts are
         // put back to receive, which is why this is refused while on the air.
-        hub.install(None, &self.relay_cfg);
-        match sdroxide_relay::open(&self.relay_cfg) {
+        hub.install(None, &cfg);
+        self.relay_claim = None;
+        if cfg.enabled() {
+            match crate::tr_switch::RelayClaim::take(&cfg, self.instance) {
+                Ok(claim) => self.relay_claim = Some(claim),
+                Err(owner) => {
+                    // The roster's name for the owner; unnamed radios are
+                    // shown by the UI after their interface, which this crate
+                    // cannot resolve, so they fall back to the id alone.
+                    let named = sdroxide_config::load_radios()
+                        .radios
+                        .iter()
+                        .find(|r| r.id == owner)
+                        .map(|r| r.name.trim().to_string())
+                        .filter(|n| !n.is_empty());
+                    let who = match named {
+                        Some(n) => format!("\"{n}\", radio id {owner}"),
+                        None => format!("radio id {owner}"),
+                    };
+                    let why = format!(
+                        "this hardware (serial port, HID board, GPIO line or CM108 pin) is \
+                         already assigned to another radio ({who}); each can belong to only \
+                         one radio"
+                    );
+                    warn!("T/R switch: {why}");
+                    hub.set_open_error(Some(why));
+                    self.emit_relay_status();
+                    return;
+                }
+            }
+        }
+        match sdroxide_relay::open(&cfg) {
             Ok(handle) => {
                 if let Some(h) = handle.as_ref() {
-                    info!("T/R switch: {}. {}", h.describe(), self.relay_cfg.sequence_note());
+                    info!("T/R switch: {}. {}", h.describe(), cfg.sequence_note());
                 }
                 hub.set_open_error(None);
-                hub.install(handle, &self.relay_cfg);
+                hub.install(handle, &cfg);
             }
             Err(e) => {
                 warn!("T/R switch: {e}");
-                hub.install(None, &self.relay_cfg);
+                hub.install(None, &cfg);
                 hub.set_open_error(Some(e.to_string()));
             }
         }
+        // The band decoder starts from this radio's current dials, not from
+        // whatever was told to the driver that was just closed.
+        self.relay_bands_told = None;
         self.emit_relay_status();
     }
 
@@ -14673,19 +15228,16 @@ impl Engine {
             self.sync_relay();
         }
 
-        if self.primary {
-            let st = hub.status();
-            if self.relay_last_status.as_ref() != Some(&st) {
-                self.relay_last_status = Some(st.clone());
-                let _ = self.event_tx.send(RadioEvent::RelayStatus(Box::new(st)));
-            }
+        let st = hub.status();
+        if self.relay_last_status.as_ref() != Some(&st) {
+            self.relay_last_status = Some(st.clone());
+            let _ = self.event_tx.send(RadioEvent::RelayStatus(Box::new(st)));
         }
     }
 
-    /// Tell the T/R switch's band decoder (issue #442) which bands this
-    /// radio's dials are in: every engine its transmit band, since whichever
-    /// radio keys brings its own; the primary its receive band too, since the
-    /// bank belongs to the station and not to any one receiver.
+    /// Tell this radio's T/R switch band decoder (issue #442) which bands its
+    /// dials are in. The module is this radio's alone, so both words follow
+    /// this radio: its receive dial between overs, its transmit dial during.
     ///
     /// Bands only. Which word a contact follows, and when it swaps its RX
     /// word for its TX word, is the relay worker's decision, made from the
@@ -14701,7 +15253,7 @@ impl Engine {
         }
         let rx = sdroxide_types::Band::containing(rx_hz);
         let tx = sdroxide_types::Band::containing(tx_hz);
-        if self.primary && told.map(|t| t.2) != Some(rx) {
+        if told.map(|t| t.2) != Some(rx) {
             hub.set_rx_band(rx);
         }
         if told.map(|t| t.3) != Some(tx) {
@@ -14724,10 +15276,15 @@ impl Engine {
     /// Recorded, never answered: keying along with it would talk over the
     /// person holding the microphone. See [`ControlUpdate::RigTx`].
     fn adopt_rig_tx(&mut self, on: bool, how: &str) {
+        // Both the CAT report and the sense line are the radio's own PTT.
+        if on && !self.allow_external_ptt {
+            return;
+        }
         if on == self.rig_tx {
             return;
         }
         self.rig_tx = on;
+        self.state.tx.external_ptt = on;
         info!(
             "the radio is {} under {how}",
             match on {
@@ -14736,6 +15293,11 @@ impl Engine {
             }
         );
         self.follow_rig_tx(on);
+        // An external ATU owns the host TX path, but the radio's own
+        // transmission always overrides it.
+        if self.atu_tx_interlocked() || self.tx_active {
+            self.sync_tx_state();
+        }
         // Straight through to the switch rather than waiting for the next tick.
         // The whole value of hearing about this early is spending none of it.
         // The bands first, as `poll_tr_switch` does: a rig that retuned and
@@ -14745,6 +15307,7 @@ impl Engine {
         if let Some(hub) = self.tr_switch.as_ref() {
             hub.publish(self.instance, self.on_air());
         }
+        let _ = self.event_tx.send(RadioEvent::State(self.state.clone()));
     }
 
     /// The receive Doppler correction currently in force, Hz — zero unless a
@@ -14780,6 +15343,37 @@ impl Engine {
     /// Drain the picture worker: a normalised upload lands in a slot, a listing
     /// or a fetched file goes straight out, a rejection becomes an operator
     /// notice.
+    /// A Voice NR that stopped (no GPU, a failed download, a GPU too slow for
+    /// realtime) leaves its receiver on RNNoise at the same strength, which is
+    /// what has been running in its place, and says why: the NR picker shows
+    /// the engine that is really running.
+    fn poll_voili(&mut self) {
+        let failed = [
+            (RxId::Main, self.main.as_mut().and_then(|c| c.voili.take_failure())),
+            (RxId::Sub, self.sub.as_mut().and_then(|c| c.voili.take_failure())),
+            (RxId::Main, self.audio_voili.take_failure()),
+        ];
+        let mut changed = false;
+        for (rx, why) in failed {
+            let Some(why) = why else { continue };
+            let level = self.state.rx[rx.index()].noise_reduction;
+            if level.engine() != Some(NrEngine::Voice) {
+                continue;
+            }
+            let fallback = level.with_engine(NrEngine::Rnn);
+            self.state.rx[rx.index()].noise_reduction = fallback;
+            self.remember_mode_setting(rx, |p| p.noise_reduction = Some(fallback));
+            let _ = self.event_tx.send(RadioEvent::Notice(Some(format!(
+                "Voice NR stopped: {why} — using NR {} instead",
+                fallback.label()
+            ))));
+            changed = true;
+        }
+        if changed {
+            let _ = self.event_tx.send(RadioEvent::State(self.state.clone()));
+        }
+    }
+
     fn poll_images(&mut self) {
         use crate::image_store::GalleryEvent;
         for ev in self.gallery.poll() {
@@ -15578,7 +16172,7 @@ impl Engine {
             Some(i) => stack[i] = entry,
             None => {
                 stack.insert(0, entry);
-                stack.truncate(3);
+                trim_band_stack(stack);
             }
         }
     }
@@ -15620,12 +16214,23 @@ impl Engine {
         let recallable = |e: &BandStackEntry| !e.mode.has_bottom_panel() || e.mode == cur_mode;
 
         if band == cur_band {
-            if let Some(stack) = self.stacks.get_mut(&band) {
-                for _ in 1..stack.len() {
-                    stack.rotate_left(1);
-                    if recallable(&stack[0]) {
-                        break;
-                    }
+            let stack = self.stacks.entry(band).or_default();
+            // Pressing the band you are on stores where you are into the entry
+            // in use before moving on, as PowerSDR does. Without it, the dial
+            // and mode changed since the last press were dropped, and a cycle
+            // round the stack came back to the entry as it was recalled (#954).
+            let at = if Band::containing(cur_entry.freq_hz) == band {
+                Some(store_in_use(stack, cur_entry, recallable))
+            } else {
+                stack.iter().position(&recallable)
+            };
+            // On to the next entry this mode recalls, counted from the one in
+            // use. Not from the top: an entry left there in a digital mode put
+            // the one in use second, and the press came straight back to it.
+            if let Some(at) = at {
+                let n = stack.len();
+                if let Some(step) = (1..n).find(|s| recallable(&stack[(at + s) % n])) {
+                    stack.rotate_left((at + step) % n);
                 }
             }
         } else {
@@ -15863,6 +16468,7 @@ impl Engine {
             queue: std::collections::VecDeque::new(),
             slices: Vec::new(),
             slice: usize::MAX, // rolls over to 0 on the first refill
+            shifted: false,
             stepped: Vec::new(),
             step_at: usize::MAX, // as `slice` above: the first step lands on 0
             mem_slices: Vec::new(),
@@ -15870,11 +16476,63 @@ impl Engine {
         });
         self.state.scan =
             sdroxide_types::ScanState { running: true, holding: false, sweeps: 0, sweep_ms: 0 };
+        // Before the first slice moves the front end, so what is held is the
+        // gain the operator was listening at.
+        self.sync_gain_hold();
         // Pick the first target now rather than waiting a poll for it, so
         // nothing has to distinguish "just started" from "just finished a
         // dwell" later on.
         self.scan_advance(now);
         self.emit_state();
+    }
+
+    /// Whether the scan in progress wants the receive gain held still: a
+    /// panorama with [`sdroxide_types::ScannerConfig::pano_hold_gain`] on.
+    fn pano_holds_gain(&self) -> bool {
+        self.state.scan.running
+            && self.scan_cfg.kind == ScanKind::Panorama
+            && self.scan_cfg.pano_hold_gain
+            && self.scan_can_sweep()
+    }
+
+    /// Bring the front end's gain hold into line with what the scan wants —
+    /// held while a panorama asks for it, let go the moment it does not.
+    ///
+    /// The hold is the front end's business ([`IqSource::hold_rx_gain`]); the
+    /// engine only says when. That keeps it off every saved setting: nothing
+    /// here goes through `remember_gain` or the band memory, and the radio's
+    /// config is never touched, so the hold is gone with the scan. A front end
+    /// with no loop of its own answers no and nothing happens; the per-band
+    /// gain recall, which is the engine's own loop, stands still for all of
+    /// them (see [`Engine::poll_gain_slot`]).
+    // Why: HDZ 2026-11-26: „ich leide darunter dass der lna autoskaled,
+    //      besser wäre den zu klemmen“.
+    fn sync_gain_hold(&mut self) {
+        let want = self.pano_holds_gain();
+        if want == self.gain_held {
+            return;
+        }
+        if want {
+            self.gain_held = self.source.hold_rx_gain(true);
+            if !self.gain_held {
+                return;
+            }
+        } else {
+            self.let_go_of_gain();
+        }
+        // The rails follow: the IF AGC is off and the LNA's automatic label
+        // dark while held, and both come back with it.
+        self.state.gains = self.source.current_gains();
+    }
+
+    /// Let go of a held receive gain, if there is one — before the front end
+    /// is stood down or swapped, so a device the next source shares (an
+    /// RSPduo's other tuner, a board reopened through the registry) is handed
+    /// over with the operator's own gain on it rather than the hold's.
+    fn let_go_of_gain(&mut self) {
+        if std::mem::take(&mut self.gain_held) {
+            self.source.hold_rx_gain(false);
+        }
     }
 
     /// Stop a running scan wherever it happens to be, which leaves the operator
@@ -15885,6 +16543,10 @@ impl Engine {
         }
         self.state.scan = sdroxide_types::ScanState::default();
         self.pano = None;
+        // Every way a scan ends comes through here — the operator, a fault, a
+        // transmission, a setting that restarts it — and the front end gets
+        // its own gain back on each of them.
+        self.sync_gain_hold();
         // A sweep drives the hardware centre itself, dial and all, so a scan
         // that stopped on a CW signal leaves a self-keying transceiver's VFO on
         // our zero-beat rather than on the station. Put it back before the
@@ -16033,10 +16695,26 @@ impl Engine {
             // showed before it.
             self.wide_levels = None;
             let n = crate::scanner::panorama_bins(lo, hi, span, self.scan_db.len());
-            self.pano = Some(Pano { lo, hi, bins: vec![f32::NAN; n], sweep_at: now, rows: 0 });
+            self.pano = Some(Pano {
+                lo,
+                hi,
+                bins: vec![f32::NAN; n],
+                sweep_at: now,
+                rows: 0,
+                shape: crate::scanner::PassbandShape::default(),
+                centers: vec![f64::NAN; n],
+                looks: [None, None],
+                odds: vec![0.0; n],
+            });
         }
         let (uh, _) = crate::scanner::panorama_geometry(self.scan_cfg.pano_usable);
         let last = self.scan.as_ref().is_some_and(|sc| sc.slice + 1 >= sc.slices.len());
+        // A panorama of one slice sees each station in the same bin every
+        // time round, where the shape estimate cannot tell it from the
+        // passband; one slice also has no seams to scallop.
+        let flatten =
+            self.scan_cfg.pano_flatten && self.scan.as_ref().is_some_and(|sc| sc.slices.len() >= 2);
+        let shifted = self.scan.as_ref().is_some_and(|sc| sc.shifted);
         // The slice before this one in the sweep, whose overlap levels this one.
         let prev = self.scan.as_ref().and_then(|sc| {
             let i = sc.slice.checked_sub(1)?;
@@ -16046,6 +16724,15 @@ impl Engine {
             self.emit_state();
         }
         if let Some(p) = self.pano.as_mut() {
+            // The receiver's own passband curve out first, so neither the
+            // levelling nor the stitch sees a hammock in every slice. Learned
+            // whether or not it is used, so switching it on mid-sweep takes
+            // effect at once.
+            // Why: HDZ 2026-11-26: „ich sehe sprünge und hängematten“.
+            p.shape.learn(&self.scan_db, span, uh);
+            if flatten {
+                p.shape.flatten(&mut self.scan_db);
+            }
             // A gain step of a decibel or more between neighbours is the front
             // end's, not the band's: match this slice to the one before it.
             // Smaller differences are left alone, so a front end on a fixed
@@ -16076,9 +16763,21 @@ impl Engine {
                 uh,
                 offset,
             );
+            crate::scanner::mark_centers(&mut p.centers, lo, hi, center, span, uh);
             if last {
                 let mut row = p.bins.clone();
                 crate::scanner::fill_panorama_gaps(&mut row);
+                // Doppelblick: this sweep is one look; with the other one in,
+                // weigh the pair, then lower what reads as the receiver's own
+                // before the strip and its S/N line see the row.
+                p.looks[usize::from(shifted)] = Some((row.clone(), p.centers.clone()));
+                if let [Some((a, ca)), Some((b, cb))] = &p.looks {
+                    crate::scanner::doppelblick([a, b], [ca, cb], lo, hi, &mut p.odds);
+                    let dropped = crate::scanner::drop_artifacts(&mut row, &p.odds);
+                    if dropped > 0 {
+                        tracing::debug!("panorama doppelblick: {dropped} artifact bins lowered");
+                    }
+                }
                 // Row to row, the pause included: what paces the strip's scale.
                 let took = now.duration_since(p.sweep_at);
                 p.sweep_at = now;
@@ -16219,6 +16918,15 @@ impl Engine {
         // Round again at either end: a scanner runs until it is stopped.
         let before = sc.slice;
         sc.slice = crate::scanner::step_index(sc.slice, sc.slices.len(), sc.back);
+        // A panorama takes every other sweep from half a stride further on.
+        if pano && before != usize::MAX && sc.slice == 0 {
+            sc.shifted = !sc.shifted;
+            let (uh, stride) = crate::scanner::panorama_geometry(pano_usable);
+            let next = crate::scanner::slice_centers_shifted(lo, hi, span, uh, stride, sc.shifted);
+            if !next.is_empty() {
+                sc.slices = next;
+            }
+        }
         let center = sc.slices[sc.slice];
         // A panorama that has just finished a sweep waits out its pause on the
         // first slice of the next one; the very first sweep starts at once.
@@ -16700,7 +17408,7 @@ impl Engine {
     /// and an HF band its own. A band never chosen on keeps the current levels.
     /// Not while keyed: the rig is then on the level this end put it on.
     fn follow_band_drive(&mut self, band: Band) {
-        if self.tx_active || self.state.tx.tune {
+        if self.tx_active || self.state.tx.tune || self.atu_rf_active() {
             return;
         }
         let mut changed = false;
@@ -16777,10 +17485,17 @@ impl Engine {
 
     /// Put the Hermes-Lite 2's PA switch back where the operator last left it
     /// on `band` (issue #444): a transverter band keeps it off to drive RF1,
-    /// an HF band keeps it on. A band never chosen on leaves it alone, and a
-    /// source with no such switch ignores the call.
+    /// an HF band keeps it on. A band never chosen on takes the radio's
+    /// configured PA setting rather than whatever the previous band left, so
+    /// one band's choice never leaks into the others. A source with no such
+    /// switch ignores the call.
     fn follow_band_pa(&mut self, band: Band) {
-        if let Some(on) = self.band_pa.get(&band).copied()
+        let want = match self.band_pa.get(&band).copied() {
+            Some(on) => Some(on),
+            None if self.source.pa_enable().is_some() => Some(self.hl2_pa_default),
+            None => None,
+        };
+        if let Some(on) = want
             && self.source.pa_enable() != Some(on)
             && self.source.set_pa_enable(on)
         {
@@ -16999,7 +17714,11 @@ impl Engine {
             return;
         }
         self.gain_slot_seen = slot.clone();
-        if !self.gain_per_band {
+        // A panorama holding its gain crosses bands slice by slice, and a
+        // gain recalled at each crossing is a level step at that seam. The
+        // band is still noted, so the stop leaves the gain the operator had
+        // rather than the one remembered for wherever the sweep ended.
+        if !self.gain_per_band || self.pano_holds_gain() {
             return;
         }
         let Some(set) = self.band_gains.get(&slot).cloned() else { return };
@@ -17558,7 +18277,7 @@ impl Engine {
                     a.out_rate,
                     self.state.rx_freq_hz(),
                 ));
-                let mut mixer = StereoMixer::new(a.producer);
+                let mut mixer = StereoMixer::new(a.producer, a.out_rate);
                 // A swap mid-announcement must not come back at full volume.
                 mixer.set_duck(self.speech_duck);
                 // Nor may it come back without the operator's trim: a rig whose
@@ -17790,6 +18509,11 @@ impl Engine {
     /// [`IqSource::release`]) is stood down first and takes the failure case
     /// with it: it goes dark, and [`Engine::poll_reconnect`] picks it up.
     fn reopen_source(&mut self) {
+        // The settings tab only saves the file; this is how the engine learns
+        // of a change to whether the radio's own PTT is followed.
+        let radio_cfg = self.store.load_radio_config();
+        self.allow_external_ptt = radio_cfg.cat.external_ptt == sdroxide_types::ExternalPtt::Allow;
+        self.hl2_pa_default = radio_cfg.hpsdr.pa_enable;
         let center = self.state.active_freq_hz();
         let Some(factory) = self.reopen.clone() else {
             warn!("runtime interface switching unavailable in this build");
@@ -17797,6 +18521,8 @@ impl Engine {
         };
         // Before the factory runs, not after it fails: an exclusively-claimed
         // device is the one thing standing between itself and its replacement.
+        // Its gain goes back first, for the same reason.
+        self.let_go_of_gain();
         self.source.release();
         // A background attempt may hold the factory; the operator's own change
         // wins as soon as that one finishes.
@@ -17819,6 +18545,9 @@ impl Engine {
         match opened {
             Ok((source, caps)) => self.adopt_source(source, caps),
             Err(e) => {
+                // Still on the old front end, and a panorama on it may still be
+                // sweeping: hold its gain again.
+                self.sync_gain_hold();
                 warn!("interface change failed: {e}");
                 let _ = self
                     .event_tx
@@ -17877,9 +18606,22 @@ impl Engine {
                 Ok(Err(e)) => {
                     // Back off: a rig that isn't there yet is the normal case
                     // here, so this must not turn into a busy retry loop.
+                    //
+                    // The first failure of an outage is logged at `warn`, with
+                    // its reason, and the rest at `debug`: that one is what an
+                    // operator reading the log the next morning has to find,
+                    // and after it the backoff only repeats itself (from
+                    // sdroxide-brown).
+                    if self.retry_every == RETRY_FIRST {
+                        warn!(
+                            "radio interface could not be opened ({e}) — retrying, every {:.0} s at most",
+                            RETRY_MAX.as_secs_f32()
+                        );
+                    } else {
+                        debug!("radio interface still unavailable: {e}");
+                    }
                     self.retry_every = (self.retry_every * 2).min(RETRY_MAX);
                     self.retry_at = Some(Instant::now() + self.retry_every);
-                    debug!("radio interface still unavailable: {e}");
                 }
                 // The worker died without answering (a panic inside a backend's
                 // open). Count it as a failed attempt; the backoff keeps that
@@ -17920,6 +18662,7 @@ impl Engine {
         // that has stopped delivering without dying still holds its USB
         // interface, so every attempt to replace it would be refused as busy
         // and the stream could never recover on its own.
+        self.let_go_of_gain();
         self.source.release();
 
         let center = self.state.active_freq_hz();
@@ -17954,10 +18697,19 @@ impl Engine {
         if self.tx_active {
             let _ = self.source.tx_end();
         }
+        // An ATU request belongs to the old source. Clear it before reconciling
+        // rig TX, so a falling rig-TX indication cannot restart the old ATU
+        // carrier while the source is being replaced.
+        self.atu_rf_requested = false;
+        self.atu_operation_active = false;
+        self.atu_band_bypass_pending = false;
         // Nor the old link's word that the radio was on the air by itself: the
         // new one reports only changes, so a stale `true` would keep receive
         // muted and transmit refused until the radio keyed again.
         self.adopt_rig_tx(false, "a new interface");
+        // A fresh front end holds nothing; whatever held the old one was let
+        // go of before it was stood down.
+        self.gain_held = false;
         self.source = source;
         self.receive_mode_seen = None;
         // The old front end's pipeline went with it.
@@ -18013,6 +18765,8 @@ impl Engine {
                 two_tone: false,
                 ..self.state.tx
             },
+            // The old source's tuner state does not describe the new source.
+            atu: Default::default(),
             // The scan was walking the old front end's span.
             scan: sdroxide_types::ScanState::default(),
             skimmer: if self.audio_mode {
@@ -18087,6 +18841,9 @@ impl Engine {
         // Drop rate-dependent / stateful DSP so it rebuilds for the new source.
         self.tx = None;
         self.tx_active = false;
+        self.rig_tx = false;
+        self.rig_audio_active = false;
+        self.state.tx.external_ptt = false;
         // The new front end has its own PTT line and reports it from scratch.
         // Carrying "still held" across the swap would swallow the next press,
         // since only an edge keys.
@@ -18448,7 +19205,23 @@ impl Engine {
     /// the rig and a tune would go out at the (typically much lower) voice
     /// drive.
     fn tx_power_level(&self) -> f32 {
-        if self.state.tx.tune { self.tx_tune_level() } else { self.tx_drive() }
+        if self.state.tx.tune || self.atu_rf_active() {
+            self.tx_tune_level()
+        } else {
+            self.tx_drive()
+        }
+    }
+
+    /// An external ATU request owns the host TX path unless the radio
+    /// itself has started transmitting.
+    fn atu_rf_active(&self) -> bool {
+        self.source.reports_atu_operation_state() && self.atu_rf_requested && !self.rig_tx
+    }
+
+    /// Whether an external antenna-tuner operation owns the host TX path.
+    fn atu_tx_interlocked(&self) -> bool {
+        self.source.reports_atu_operation_state()
+            && (self.atu_operation_active || self.atu_rf_requested)
     }
 
     /// The drive actually used: the operator's setting, calibrated for the band
@@ -18578,6 +19351,12 @@ impl Engine {
     /// keyboard binding, or the radio's own PTT line ([`Self::apply_hw_ptt`]).
     /// Every route lands here so they cannot drift apart.
     fn set_ptt(&mut self, on: bool) {
+        // The external ATU owns the transmitter until its request ends.
+        // Ignore operator key-downs, but always permit key-up.
+        if on && self.atu_tx_interlocked() {
+            return;
+        }
+
         // …and over a burst-only over. A hand on PTT while the 1750 Hz burst is
         // still playing means the operator is about to speak, so the over
         // becomes theirs and the end of the burst must not take it away from
@@ -18666,6 +19445,50 @@ impl Engine {
         }
     }
 
+    fn sync_rig_tx_audio(&mut self) {
+        let voice = matches!(self.state.rx[0].mode, Mode::Usb | Mode::Lsb | Mode::Am | Mode::Nfm);
+        let active = self.rig_tx
+            && !self.tx_active
+            && !self.digi_tx
+            && !self.voice_tx
+            && !self.tci_tx
+            && !self.state.tx.tune
+            && voice
+            && self.source.feeds_audio_on_rig_tx();
+        if active == self.rig_audio_active {
+            return;
+        }
+        self.rig_audio_active = active;
+        self.tx_pace = None;
+        self.mic_fifo.clear();
+        self.tx_analyzer.reset();
+        self.voice_peak = 0.0;
+        self.voice_blocks = 0;
+        if let Some(mic) = self.mic.as_mut() {
+            while mic.consumer.pop().is_ok() {}
+        }
+        // Like a host over: a half-duplex radio is not read for its length, so
+        // what it streamed meanwhile is dropped rather than replayed as fresh
+        // receive audio after the key-up (see `tx_end`).
+        if !self.caps.full_duplex {
+            if active {
+                self.source.set_rx_paused(true);
+            } else {
+                self.source.discard_pending_rx();
+                self.source.set_rx_paused(false);
+            }
+        }
+        if active {
+            if self.voice.is_recording() {
+                self.voice.stop_record();
+                self.emit_voice_status();
+            }
+            self.stop_voice_preview();
+            self.rebuild_sub_tone();
+        }
+        info!(active, "host voice audio following the radio's local PTT (no CAT key/unkey)");
+    }
+
     /// The radio's own PTT line changed state — a foot switch, a mic button, or
     /// whatever is wired to the board's PTT input.
     ///
@@ -18682,7 +19505,9 @@ impl Engine {
         if closed == self.hw_ptt {
             return; // a level, re-reported; only edges do anything
         }
-        if closed && (self.tx_active || self.state.tx.tune || self.digi_tx) {
+        if closed
+            && (self.atu_tx_interlocked() || self.tx_active || self.state.tx.tune || self.digi_tx)
+        {
             return; // someone else owns this over — and owns its key-up too
         }
         self.hw_ptt = closed;
@@ -18693,11 +19518,18 @@ impl Engine {
     /// Reconcile the TX hardware state with `ptt || tune`, enforcing the
     /// safety rails on key-down.
     fn sync_tx_state(&mut self) {
-        let want_tx = self.state.tx.ptt || self.state.tx.tune;
+        let requested_tx = self.atu_rf_active() || self.state.tx.ptt || self.state.tx.tune;
+        let want_tx = requested_tx;
+
         if want_tx == self.tx_active {
             return;
         }
         if want_tx {
+            // The radio is already transmitting under its own control.
+            // Refuse a new host key-down, but do not interrupt an active over.
+            if self.rig_tx {
+                return self.deny_tx("the radio is transmitting on its own PTT");
+            }
             // **A receive-only mode cannot be keyed, by any route.** The chrome
             // stops offering a PTT in WEFAX, NAVTEX and the rest (issue
             // #239), and this is the half that makes the refusal true rather
@@ -18723,15 +19555,6 @@ impl Engine {
                 return self.deny_tx(&format!(
                     "SWR guard tripped at {swr:.1}:1. Acknowledge it to transmit again"
                 ));
-            }
-            // The radio is already transmitting under its own control —
-            // somebody has their hand on its microphone. Keying here would put
-            // sdroxide's audio into an over that is not its to drive, and on a
-            // rig whose key-down doubles as an audio-source switch it would cut
-            // the operator off mid-word. Placed with the other pure state
-            // checks, before anything acquires or tears down.
-            if self.rig_tx {
-                return self.deny_tx("the radio is transmitting on its own PTT");
             }
             // The station's transmit interlock: one radio on the air at a
             // time. First among the rails, before anything with side effects,
@@ -19492,6 +20315,12 @@ impl Engine {
 
     /// Transmit slot `slot`, keying up the same way the operator's PTT does.
     fn start_voice_play(&mut self, slot: usize) {
+        // The external ATU owns the transmitter until its request ends.
+        // Do not allow a voice-keyer transmission to start during tuning.
+        if self.atu_tx_interlocked() {
+            warn!("voice keyer: external ATU operation is active");
+            return;
+        }
         if !self.state.rx[0].mode.allows_voice_keyer() {
             warn!("voice keyer: not available in {}", self.state.rx[0].mode.label());
             return;
@@ -19864,9 +20693,10 @@ impl Engine {
         if self.audio_mode || self.caps.tx_audio {
             return self.tx_block_audio();
         }
+        let atu_rf = self.atu_rf_active();
         // Digital-mode burst: the FT8/FT4 controller supplies the audio; the
         // real mic is drained and discarded so it can't leak into the burst.
-        if self.digi_tx {
+        if self.digi_tx && !atu_rf {
             return self.tx_block_digi();
         }
 
@@ -19882,7 +20712,7 @@ impl Engine {
         // had gone dead for the rest of the over.
         let bursting = fm && self.burst.is_some();
         // Fill the 48 kHz FIFO from whoever owns this over (mic or TCI client).
-        if !bursting && !self.fill_tx_audio_fifo() {
+        if !bursting && !atu_rf && !self.fill_tx_audio_fifo() {
             std::thread::sleep(Duration::from_millis(2));
             return Ok(());
         }
@@ -19897,10 +20727,11 @@ impl Engine {
 
         tx.mod_buf.clear();
         let mut burst_done = false;
-        if self.state.tx.tune || tx.modulator.is_none() {
-            // Steady carrier at the tune level — or, with two-tone on, the test
-            // signal at the same peak level. A PTT in CW only gets here with no
-            // keyer to hold the over for (see `set_ptt`).
+        if self.state.tx.tune || atu_rf || tx.modulator.is_none() {
+            // An external ATU request needs a steady carrier. The radio's own
+            // TUNE may use the two-tone test signal at the same peak level.
+            // A PTT in CW only gets here with no keyer to hold the over for
+            // (see `set_ptt`).
             let level = tune_level;
             // The recording tap has no other source of TX audio during tune —
             // without this the tap goes quiet for the tune's duration and
@@ -20135,6 +20966,7 @@ impl Engine {
     /// its own modulation. PTT is asserted separately by `sync_tx_state`.
     fn tx_block_audio(&mut self) -> crate::Result<()> {
         let mut audio = [0.0f32; TX_AUDIO_BLOCK];
+        let atu_rf = self.atu_rf_active();
         // The digital mode's burst has played out, and the 1750 Hz burst has —
         // two different bursts, both of which end an over, so they are named
         // apart rather than sharing one flag.
@@ -20144,7 +20976,7 @@ impl Engine {
         // over a digital burst or a tune, both of which own their whole block.
         let mut signalling = false;
 
-        if self.digi_tx {
+        if self.digi_tx && !atu_rf {
             self.feed_digi_mic();
             // Full scale into the rig, as the tune tone below goes out on a
             // radio with its own power control — and for the same reason. That
@@ -20161,7 +20993,7 @@ impl Engine {
             // the over. Where it is read, `fill_digi_tx_block` queued the block
             // instead and this finds the digi already spoken for.
             self.play_cw_sidetone(&audio);
-        } else if self.state.tx.tune {
+        } else if self.state.tx.tune || atu_rf {
             // An audio-modulated rig (CAT/TCI) needs a tone to produce a carrier;
             // silence would key up with no output. On a rig with its own power
             // control the tone is just the modulating signal and goes out at full
@@ -20359,7 +21191,7 @@ impl Engine {
         let vfo = dial + self.rig_cw_offset_hz();
         // Asking for a centre the front end is already on costs a skimmer
         // restart and a CAT write for nothing.
-        if (self.state.center_hz - (vfo + self.lo_offset_hz())).abs() >= 0.5 {
+        if (self.state.center_hz - self.lo_centre_for(vfo)).abs() >= 0.5 {
             if self.retune_for_vfo(vfo) {
                 // What a refused tune goes back to is a dial, not a VFO.
                 self.good_vfo_hz = dial;
@@ -20459,7 +21291,14 @@ impl Engine {
         let usable = span * 0.45; // keep VFO out of the outer 5% roll-off
         let vfo = self.state.active_freq_hz();
         let from_lo = (vfo - self.state.center_hz).abs();
-        if from_lo > usable || from_lo < self.lo_guard_hz() {
+        // Tuned across a preselector edge from the LO: the VFO is behind the
+        // other filter now. Only where a retune would actually move the LO, so
+        // a front end with no better place is not asked again on every call.
+        let edges = self.source.preselector_edges();
+        let crossed = !edges.is_empty()
+            && !crate::source::same_preselector(vfo, self.state.center_hz, edges)
+            && (self.lo_centre_for(vfo) - self.state.center_hz).abs() >= 0.5;
+        if from_lo > usable || from_lo < self.lo_guard_hz() || crossed {
             self.retune_for_vfo(vfo);
         } else {
             // In span on the centre the hardware is already on, so this dial is
@@ -20574,18 +21413,30 @@ impl Engine {
     /// the VFO last: a DC spike inside the passband is a poorer receiver, but a
     /// receiver, which "outside the tuning range" is not.
     fn retune_for_vfo(&mut self, vfo_hz: f64) -> bool {
-        let offset = self.lo_offset_hz();
-        let center = [vfo_hz + offset, vfo_hz - offset, vfo_hz]
-            .into_iter()
-            .find(|&c| self.can_tune(c))
-            // Nothing is reachable: ask for the natural place anyway, so the
-            // refusal below reports the range rather than inventing a reason.
-            .unwrap_or(vfo_hz + offset);
+        let center = self.lo_centre_for(vfo_hz);
         if !self.retune_named(center, vfo_hz) {
             return false;
         }
         self.good_vfo_hz = vfo_hz;
         true
+    }
+
+    /// Where the LO goes for `vfo_hz`: the first of
+    /// [`crate::source::lo_centres`] the front end can tune — which keeps the
+    /// LO behind the VFO's preselector filter — or, with none reachable, the
+    /// natural place anyway, so the refusal reports the range rather than
+    /// inventing a reason.
+    fn lo_centre_for(&self, vfo_hz: f64) -> f64 {
+        let offset = self.lo_offset_hz();
+        crate::source::lo_centres(
+            vfo_hz,
+            offset,
+            self.lo_guard_hz(),
+            self.source.preselector_edges(),
+        )
+        .into_iter()
+        .find(|&c| self.can_tune(c))
+        .unwrap_or(vfo_hz + offset)
     }
 
     /// Whether the front end says it can put its LO here. A front end that
@@ -21128,7 +21979,7 @@ mod recording_tap_tests {
         use sdroxide_types::AudioRoute;
         let (out, mut speaker) = rtrb::RingBuffer::<f32>::new(64);
         let (tap, mut rec) = rtrb::RingBuffer::<f32>::new(64);
-        let mut mixer = StereoMixer::new(out);
+        let mut mixer = StereoMixer::new(out, 48_000.0);
         mixer.rec_tap = Some(tap);
 
         mixer.set_route(AudioRoute::Left);
@@ -21153,7 +22004,7 @@ mod recording_tap_tests {
     fn one_receiver_records_dual_mono() {
         let (out, _speaker) = rtrb::RingBuffer::<f32>::new(64);
         let (tap, mut rec) = rtrb::RingBuffer::<f32>::new(64);
-        let mut mixer = StereoMixer::new(out);
+        let mut mixer = StereoMixer::new(out, 48_000.0);
         mixer.rec_tap = Some(tap);
 
         // Receive, no sub: the same sample in both channels.
@@ -21189,7 +22040,7 @@ mod recording_tap_tests {
     fn the_receive_trim_lifts_the_speakers_and_not_the_recording() {
         let (out, mut speaker) = rtrb::RingBuffer::<f32>::new(64);
         let (tap, mut rec) = rtrb::RingBuffer::<f32>::new(64);
-        let mut mixer = StereoMixer::new(out);
+        let mut mixer = StereoMixer::new(out, 48_000.0);
         mixer.rec_tap = Some(tap);
         mixer.rec_mono = true;
 
@@ -21225,7 +22076,7 @@ mod recording_tap_tests {
     fn mono_recording_stays_one_channel() {
         let (out, _speaker) = rtrb::RingBuffer::<f32>::new(64);
         let (tap, mut rec) = rtrb::RingBuffer::<f32>::new(64);
-        let mut mixer = StereoMixer::new(out);
+        let mut mixer = StereoMixer::new(out, 48_000.0);
         mixer.rec_tap = Some(tap);
         mixer.rec_mono = true;
 
@@ -21372,7 +22223,9 @@ mod stereo_tests {
             })
             .collect();
 
-        for level in NrLevel::ALL {
+        // Not Voice: selecting it starts a 233 MB model download into the
+        // user's cache, and until that is in RNNoise runs, which is covered.
+        for level in NrLevel::ALL.into_iter().filter(|l| l.engine() != Some(NrEngine::Voice)) {
             rx.noise_reduction = level;
             for block in iq.chunks(16_384) {
                 let (out, _) = chain.run(block, &rx, false);
@@ -22298,6 +23151,33 @@ mod tap_level_tests {
         // An empty block asks nothing and changes nothing.
         let (mut level, mut gain) = (f32::NAN, 3.0f32);
         assert_eq!(tap_gain_for(&mut level, &mut gain, &[], 48_000.0), 3.0);
+    }
+}
+
+#[cfg(test)]
+mod zoom_lane_window_tests {
+    use super::{ZoomLane, zoom_lane_fft};
+
+    /// The window a view gets must not depend on the zoom steps that led there.
+    #[test]
+    fn the_window_is_the_same_from_either_side() {
+        let (full, decim, fft) = (192_000.0, 8u32, zoom_lane_fft(2560));
+        let lane = |view| ZoomLane::new(full, decim, 0.0, 0.0, 0.1, fft, view, 28.0);
+        // The two ends of the step this decimation covers, and between them.
+        let spans = [17_000.0, 14_000.0, 11_500.0, 9_000.0];
+        let fresh: Vec<usize> = spans.iter().map(|&v| lane(v).analyzer.window_len()).collect();
+        assert!(fresh.first() < fresh.last(), "the step needs two windows: {fresh:?}");
+
+        let mut zooming_in = lane(spans[0]);
+        for (&view, &want) in spans.iter().zip(&fresh) {
+            zooming_in.rewindow(view, 0.1, 28.0);
+            assert_eq!(zooming_in.analyzer.window_len(), want, "zooming in to {view}");
+        }
+        let mut zooming_out = lane(spans[3]);
+        for (&view, &want) in spans.iter().zip(&fresh).rev() {
+            zooming_out.rewindow(view, 0.1, 28.0);
+            assert_eq!(zooming_out.analyzer.window_len(), want, "zooming out to {view}");
+        }
     }
 }
 

@@ -61,6 +61,11 @@ pub(crate) struct UiSink<'a> {
     /// lane, which this module has no other reason to know about, and off the
     /// same `self` this sink has already taken apart.
     pub zoom_out: (f64, f64),
+    /// How far the engine has moved the floor on screen from the one asked for
+    /// (`SdroxideApp::floor_shift_db`). An absolute fader position is a floor
+    /// as drawn, the one the rail shows, so this comes off it before it is
+    /// stored; a relative step moves both alike and needs nothing.
+    pub floor_shift: f32,
 }
 
 /// Which binding table an in-flight momentary press came from. Held state is
@@ -313,7 +318,7 @@ pub(crate) fn apply_action(
                 ui.view.clamp_to(ui.zoom_out.0, ui.zoom_out.1);
             }
             SpectrumFloorDb => {
-                let v = target.unwrap_or(ui.view.db_floor + delta);
+                let v = target.map_or(ui.view.db_floor + delta, |t| t - ui.floor_shift);
                 ui.view.set_levels_by_hand(v, ui.view.db_ceil);
             }
             SpectrumCeilDb => {
@@ -777,24 +782,33 @@ impl InputRuntime {
                 self.held
                     .iter()
                     .filter(|h| {
-                        if !focused || typing {
-                            return true;
-                        }
                         if timeout > 0.0 && (now - h.since) as f32 > timeout {
                             return true;
                         }
+                        // Window focus and a focused widget are about the
+                        // keyboard and the mouse, whose key-up the window may
+                        // never see. A MIDI or TMate control is pressed and let
+                        // go by its own messages, which arrive either way:
+                        // releasing it here as well cut every element of a MIDI
+                        // straight key to one frame while another window had
+                        // the focus, until a click brought it back (#961).
+                        let lost = !focused || typing;
                         match h.src {
-                            HeldSource::Key(ix) => keys
-                                .get(ix)
-                                .and_then(|b| Key::from_name(&b.chord.key))
-                                .map(|k| !i.key_down(k))
-                                .unwrap_or(true),
-                            HeldSource::Mouse(ix) => mouse
-                                .get(ix)
-                                .map(|b| !i.pointer.button_down(egui_button(b.button)))
-                                .unwrap_or(true),
+                            HeldSource::Key(ix) => {
+                                lost || keys
+                                    .get(ix)
+                                    .and_then(|b| Key::from_name(&b.chord.key))
+                                    .map(|k| !i.key_down(k))
+                                    .unwrap_or(true)
+                            }
+                            HeldSource::Mouse(ix) => {
+                                lost || mouse
+                                    .get(ix)
+                                    .map(|b| !i.pointer.button_down(egui_button(b.button)))
+                                    .unwrap_or(true)
+                            }
                             // MIDI releases arrive as messages, not as polled
-                            // state; only the global conditions above end them.
+                            // state; only the hold timeout above ends them.
                             HeldSource::Midi(_) | HeldSource::Tmate2(_) => false,
                         }
                     })
@@ -1516,7 +1530,7 @@ fn indicator(act: Action, state: &RadioState, view: &ViewState) -> Option<u8> {
     let on = |b: bool| Some(if b { 127u8 } else { 0 });
     let frac = |v: f32| Some((v.clamp(0.0, 1.0) * 127.0).round() as u8);
     match act {
-        Ptt => on(state.tx.ptt),
+        Ptt => on(state.tx.ptt_on()),
         TuneCarrier => on(state.tx.tune),
         Mute => on(state.rx[0].muted),
         NoiseBlanker => on(state.noise_blanker),
@@ -1590,6 +1604,21 @@ mod tests {
     use super::*;
     use sdroxide_types::{Band, Mode};
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn ptt_indicator_follows_external_ptt_without_changing_commanded_state() {
+        let mut state = RadioState::default();
+        let view = ViewState::default();
+        assert_eq!(indicator(Action::Ptt, &state, &view), Some(0));
+        state.tx.external_ptt = true;
+        assert_eq!(indicator(Action::Ptt, &state, &view), Some(127));
+        assert!(!state.tx.ptt);
+        state.tx.external_ptt = false;
+        assert_eq!(indicator(Action::Ptt, &state, &view), Some(0));
+        state.tx.ptt = true;
+        assert_eq!(indicator(Action::Ptt, &state, &view), Some(127));
+    }
+
     fn sink<'a>(
         view: &'a mut ViewState,
         flags: &'a mut [bool; 6],
@@ -1616,6 +1645,7 @@ mod tests {
             // used to read straight off it. A test about the clamp itself sets
             // this after building the sink.
             zoom_out: (0.0, 0.0),
+            floor_shift: 0.0,
         }
     }
 
@@ -1860,6 +1890,64 @@ mod tests {
         assert_eq!(cmds, vec![Command::SetPtt(false)]);
     }
 
+    /// #961: a MIDI straight key held while the window is not focused, or
+    /// while a widget has the keyboard, stays down until its own note-off.
+    #[test]
+    fn a_midi_hold_survives_lost_focus_and_ends_on_its_note_off() {
+        let mut runtime = InputRuntime {
+            cfg: InputSettings::default(),
+            held: Vec::new(),
+            accum: HashMap::new(),
+            key_capture: None,
+            midi_learn: None,
+            learn_values: Vec::new(),
+            last_midi: None,
+            midi: None,
+            midi_sent: Default::default(),
+            last_tmate2: None,
+            tmate2: None,
+            tmate2_sent: false,
+            tmate2_shown: None,
+            tmate2_peak_w: 0.0,
+        };
+        runtime.cfg.ptt_hold_timeout_s = 0.0;
+        runtime.cfg.midi.bindings.push(sdroxide_types::MidiBinding {
+            action: Action::CwStraight,
+            button_mode: ButtonMode::Momentary,
+            ..Default::default()
+        });
+        let mut state = RadioState::default();
+        let mut view = ViewState::default();
+        let mut flags = [false; 6];
+        let mut speech_acts = Vec::new();
+        let mut ui = sink(&mut view, &mut flags, &mut speech_acts);
+        let mut cmds = Vec::new();
+        let ctx = eframe::egui::Context::default();
+        let unfocused = || eframe::egui::RawInput { focused: false, ..Default::default() };
+
+        runtime.midi_button(0, true, 0.0, &mut state, &mut ui, &mut cmds);
+        for _ in 0..3 {
+            ctx.run_ui(unfocused(), |eui| {
+                runtime.poll_pointer_and_keys(eui.ctx(), &mut state, &mut ui, &mut cmds);
+            })
+            .drop_without_applying_deltas();
+        }
+        assert!(runtime.cw_straight_midi_held(), "an unfocused window released the MIDI key");
+
+        runtime.midi_button(0, false, 1.0, &mut state, &mut ui, &mut cmds);
+        assert!(!runtime.cw_straight_midi_held(), "the note-off did not release it");
+
+        // The hold timeout still ends a hold whose note-off never came.
+        runtime.cfg.ptt_hold_timeout_s = 1.0;
+        runtime.midi_button(0, true, 0.0, &mut state, &mut ui, &mut cmds);
+        let late = eframe::egui::RawInput { focused: false, time: Some(5.0), ..Default::default() };
+        ctx.run_ui(late, |eui| {
+            runtime.poll_pointer_and_keys(eui.ctx(), &mut state, &mut ui, &mut cmds);
+        })
+        .drop_without_applying_deltas();
+        assert!(!runtime.cw_straight_midi_held(), "the hold timeout no longer releases it");
+    }
+
     #[test]
     fn tuning_lock_holds_the_frequency() {
         let mut state = RadioState { vfo_a_hz: 7_100_000.0, ..RadioState::default() };
@@ -1997,6 +2085,29 @@ mod tests {
         );
         assert_eq!(cmds, vec![Command::SetVolume { rx: RxId::Main, v: 0.25 }]);
         assert_eq!(state.rx[0].volume, 0.25);
+    }
+
+    /// A floor fader sets the floor as drawn, the one the rail shows: with the
+    /// engine holding it 20 dB under the one asked for, the fader's -80 dB is
+    /// stored as -60 dB.
+    #[test]
+    fn absolute_floor_is_the_floor_as_drawn() {
+        let mut state = RadioState::default();
+        let mut view = ViewState { db_ceil: 0.0, ..Default::default() };
+        let mut flags = [false; 6];
+        let mut speech_acts = Vec::new();
+        let mut ui = sink(&mut view, &mut flags, &mut speech_acts);
+        ui.floor_shift = -20.0;
+        let mut cmds = Vec::new();
+        apply_action(
+            Action::SpectrumFloorDb,
+            ActionInput::Absolute(0.5),
+            ButtonMode::Momentary,
+            &mut state,
+            &mut ui,
+            &mut cmds,
+        );
+        assert_eq!(view.db_floor, -60.0);
     }
 
     /// Tuning has no meaningful absolute position; a fader bound to it must be

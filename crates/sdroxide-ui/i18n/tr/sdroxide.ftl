@@ -91,6 +91,9 @@ settings-ui-tuning-snap = İlk basışta adıma oturt
 settings-ui-smoothing = Şelale yumuşatma
 settings-ui-smoothing-interpolate = Ara değer hesapla
     .hint = Her ekran pikselini çevresindeki bin'ler ve satırlarla karıştırır; böylece ekran dönüşümden geniş olduğunda bir sinyal sürekli görünür. Dikdörtgen bir şelale için kapatın — bin başına bir blok, satır başına bir — çünkü bir sinyalin şeklini resimden okumak buna bağlıdır: ara değerli bir sinyal, gerçekten daha geniş olanından ayırt edilemez. Daha büyük bir FFT (FFT çipi) bunun diğer yarısıdır.
+settings-ui-waterfall-time-labels = Şelale saatleri
+settings-ui-waterfall-time-labels-show = Solda UTC etiketleri
+    .hint = Şelalenin zaman çizgilerinin yanına UTC saatini yazar. Kapalıyken soluk çizgiler kalır ve yuvarlak saatleri göstermeye devam eder, etiketler kaldırılır.
 settings-ui-clock = Saat
 settings-ui-clock-show = Panadaptörde UTC + yerel saat
     .hint = Panadaptörün sağ üst köşesinde, UTC ve kendi saatinizde bir duvar saati.
@@ -573,6 +576,7 @@ settings-controls-points-per-step = Adım başına yumuşak kaydırma
 settings-controls-points-per-step-hover = Ne kadar yumuşak kaydırmanın bir adım sayılacağı, punto olarak: dokunmatik yüzey, serbest dönen başparmak tekeri, bir çentiği parçalar hâlinde bildiren teker. Küçük değer daha hızlıdır. Tam çentik bildiren bir teker, bu değer ne olursa olsun çentik başına bir adım atar.
 settings-controls-zoom-rate = Yakınlaştırma hızı
 settings-controls-click-tune-rounding = Tıklayarak ayarda yuvarlama
+settings-controls-click-tune-rounding-cw = Tıklayarak ayarda yuvarlama (CW)
 settings-controls-invert-wheel-direction = Tekerlek yönünü ters çevir
 settings-controls-left-drag-tunes-well-pans = Sol sürükleme hem ayarlar hem kaydırır
 settings-controls-off-makes-left-drag-pan = Kapalıyken sol sürükleme, sağ sürükleme gibi yalnızca görünümü kaydırır.
@@ -828,8 +832,6 @@ settings-relay-line = Hat
 settings-relay-transmitting = Yayında olmak
 settings-relay-high-line = yüksek hat
 settings-relay-most-opto-isolated-interfaces-pull = Çoğu optik izoleli arayüz, telsiz anahtarlandığında hattı aşağı çeker; bu yüzden genellikle kapalıdır
-settings-relay-belongs-radio = Bağlı olduğu radyo
-settings-relay-which-radio-tab-sensed-transceiver = Algılanan telsizin hangi radyo sekmesinde olduğu. Tek radyolu bir istasyonda bu 1'dir ve hiçbir şey buna bağlı değildir.
 settings-relay-needs-serial-port-handshake-lines = Bir seri bağlantı noktası gerektirir — el sıkışma hatları onun üzerindedir.
 settings-relay-wiring-only-fail-safe-survives = Bu programdan sağ kurtulan tek emniyet, kablolamadır.
 settings-relay-choose-tx-closes-so-de = “TX closes” seçin; böylece kart çekildiğinde, bilgisayar kapalıyken ya da sdroxide çalışmazken istediğiniz durum *enerjisiz* kontak olsun. Enerjisiz olmanın topraklı anlamına gelecek şekilde kablolandığında, ölü bir röle SDR'yi sağır bırakır — rahatsız edici ama güvenli. Diğer yönde kablolandığında ölü bir röle ve tek bir yayın, ölü bir ön uç demektir. Arkasında gerçek bir amplifikatör varsa ilkini alın.
@@ -1046,6 +1048,7 @@ settings-profiles-delete = “{ $name }” sil
 
 settings-relay-not-usable = Henüz kullanılamaz: { $why }
 settings-relay-receiving = alıyor
+settings-relay-owned-by-this-radio = bu telsize atandı
 settings-relay-rx-tx-words = { $rx } / TX { $tx }
 
 ## Ayarlar penceresi, Sunucular: değerli iletiler
@@ -1877,8 +1880,6 @@ settings-radio-both-tuners-running-api-fixes = Her iki tuner çalışırken API,
 settings-radio-rates-below-2-msps-run = 2 Msps'nin altındaki hızlar ADC'yi 2 Msps'de çalıştırır ve servisteki seyreltmeyle elde edilir. Uygula ile etkinleşir.
 settings-radio-reduced-adc-resolution = {"  "}(azaltılmış ADC çözünürlüğü)
 topbar-sdrplay-if-hint = Tek tuner sıfır IF yerine düşük IF'de (1,620 MHz): merkezde DC tepesi, LO sızıntısı veya imge yok. 2 Msps'ye kadar varsayılan; daha geniş hız sıfır IF'de çalışır, oradaki tıklama düşük IF'de 2 Msps'ye geçer. Geçiş radyoyu yeniden açar.
-topbar-sdrplay-if-low-hint = Düşük IF (1,620 MHz): merkezde DC tepesi, LO sızıntısı veya imge yok. Tıkla: 2 Msps üstü hızlar için sıfır IF.
-topbar-sdrplay-if-zero-hint = Sıfır IF: merkezdeki DC tepesi, LO sızıntısı ve imge sinyal gibi görünür. Bu artefaktlardan kaçınmak için bant genişliğini 2 Msps'ye düşürüp düşük IF kullan: tıkla.
 topbar-sdrplay-if-dual = İki tuner'ı çalışan bir RSPduo zaten düşük IF'de
 settings-radio-if-bandwidth = IF bant genişliği
 settings-radio-low-if = Düşük IF
@@ -2043,8 +2044,8 @@ topbar-logbook-spots-awards-memories-scanner = Günlük, spotlar, ödüller, haf
 topbar-system = SİSTEM
 topbar-linked = Bağlı
 topbar-not-linked = Bağlı değil
-topbar-bar-trace = çubuk / iz
-topbar-needle-bar-trace = iğne / çubuk / iz
+topbar-bar-trace = çubuk / LED / iz
+topbar-needle-bar-trace = iğne / çubuk / LED / iz
 topbar-swap-vfos = VFO'ları değiştir
 topbar-copy-b = A'yı B'ye kopyala
 topbar-clip = Pano: sol doldurur / sağ boşaltır
@@ -2184,10 +2185,6 @@ topbar-radio-s-own-power-switch =
     AÇIK komutunun bir şeye ulaşması için radyonun kontrol ucu kapalıyken uyanık kalmalıdır: LAN üzerinden Network Control, ya da ön panelden kapalı bir cihazda şebekeden beslenmeye devam eden bir CI-V portu.
 topbar-switch-radio = Radyoyu aç
 topbar-switch-radio-off-audio-meters = Radyoyu kapat. Ses ve metreler onunla birlikte durur.
-topbar-what-second-aerial-click-swap =
-    İkinci anten ne için — değiştirmek için tıklayın.
-
-    İPTAL, onu birinciden, yerel bir gürültü kaynağının her ikisinde de hizalandığı kazanç, faz ve gecikmeyle çıkarır: gürültü iptal eden bir fazlayıcının DSP biçimi. BİRLEŞTİR, ikisini her birinin ne kadar iyi duyduğuna göre ağırlıklandırıp güçlendiren fazda toplar — çeşitlilik alımı, sönümlemeleri doldurur.
 topbar-hold = TUT
 topbar-stop-filter-moving-reach-moment = Filtrenin hareket etmesini durdurun. Bir boşluk belirir belirmez buna uzanın: uyarlanmaya bırakılmış bir filtre, en yüksek olan şeye yeniden yönelir; sessiz bir bantta bu, dinlediğiniz istasyondur.
 topbar-restart = YENİDEN BAŞLAT
@@ -2296,6 +2293,20 @@ topbar-recent = SON
 topbar-recent-empty =
     Bir yerde 3 sn sonra dolar
 topbar-mode = MOD
+topbar-recent-more = { $n } DAHA
+topbar-recent-less = DAHA AZ
+topbar-mode-tab-voice = Ses
+topbar-mode-tab-broadcast = Yayın
+topbar-mode-tab-keyboard = Klavye
+topbar-mode-tab-weak = Zayıf sinyal
+topbar-mode-tab-utility = Hizmetler
+topbar-mode-legend-tx = gönderir
+topbar-mode-legend-rx = yalnızca alım
+topbar-digi-image = Görüntü
+topbar-digi-data = Veri
+topbar-digi-aviation = Havacılık
+topbar-digi-sea = Deniz
+topbar-digi-probes = Sondalar
 
 ## Üst çubuk: Sistem kutusunun pencere çipleri.
 
@@ -6043,9 +6054,6 @@ textmodem-psk-coded-hint =
            *[other] taşıyıcı
         }, { $code }, { $bw } Hz genişlik
 
-topbar-sk-filter-after-nr-hint = SK, RNN/DFNR'den sonra — dolayısıyla AGC'den de sonra: filtrenin aldığı geri gelmez (yanındaki güçlendirmeye bak); kapalı: seviyeyi geri getiren AGC'den önce
-topbar-sk-filter-boost-hint = SK filtresinden sonra güçlendirme, 0–18 dB (5 dB), tam ölçeğin altında yumuşak sınırlı: NR'den sonra filtrenin aldığı seviyeyi kimse geri getirmez
-topbar-sk-filter-boost-before-nr = NR'den önce AGC seviyeyi geri getirir; güçlendirme yalnızca NR'den sonra çalışır
 
 ## hfdl: yer istasyonları (src/app/hfdl.rs)
 
@@ -6147,3 +6155,19 @@ hfdl-feed-sbs-lan-hint = Kapalı: yalnızca bu bilgisayardaki programlar bağlan
 hfdl-feed-sbs-status = { $clients ->
        *[other] { $clients } istemci bağlı
     } · { $n } konum gönderildi
+
+backend-perseus = Microtelecom Perseus (USB)
+
+settings-radio-no-perseus-found-press = Perseus alıcı bulunamadı — yeniden tarayın
+
+settings-radio-settled-at-open = açılışta sabitlenir: alıcı bu hız için FPGA'sını yeniden programlar, değiştirmek radyoyu yeniden açar
+
+settings-radio-preselector = Ön seçici
+
+settings-radio-preselector-hover = Alıcının ön seçici filtresi. Yalnızca 1,5 MHz üzerinde kullanılabilir; altında radyo onu devre dışı bırakır, çünkü devredeyken bandı değil sinyali kaldırırdı.
+
+settings-radio-perseus-below-1-5-mhz = Yalnızca alım. 1,5 MHz altında ön seçici otomatik olarak devre dışı bırakılır: orada devredeyken yayın bandını değil sinyali kaldırır.
+
+settings-radio-dither-hover = ADC'de donanım dithering: en alt bitler doğrusal kalsın diye biraz gürültü ekler. Sessiz bant için kapalı, daha temiz ölçüm için açık.
+
+settings-radio-preamp-hover = ADC'nin ön yükselticisi: alıcının ikinci kazanç katı, yaklaşık 10 dB. Sessiz bir bant gerekmiyorsa kapalı: gürültü tabanını sinyalle birlikte yükseltir.

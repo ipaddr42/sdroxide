@@ -224,6 +224,10 @@ pub struct SdroxideApp {
     /// The startup version check still in flight, if there is one.
     update_fetch: Option<std::sync::mpsc::Receiver<String>>,
     sent_cfg: Option<SpectrumConfig>,
+    /// When `sent_cfg` last changed the floor or ceiling, on the UI clock.
+    levels_sent_at: f64,
+    /// The last floor shift a frame told of — see [`App::floor_shift_db`].
+    floor_shift: std::cell::Cell<f32>,
     /// What the engine was last told about a hole in the picture
     /// ([`Command::SetViewUncovered`]); `None` until the first frame.
     sent_uncovered: Option<bool>,
@@ -371,6 +375,10 @@ pub struct SdroxideApp {
     /// the whole station: every radio tab holds the same one.
     alerts: alerts::AlertRuntime,
     radio_cfg: Option<sdroxide_types::RadioConfig>,
+    /// The SDRplay rate the IF chip left when it went to the low IF from a
+    /// span wider than the low IF reaches, so the click back to IF 0 can
+    /// return to it. Held for the session only; the SR chip clears it.
+    sdrplay_wide_rate_hz: Option<f64>,
     /// The config of the radio lent to this one as its panadapter receiver,
     /// by id: its diversity filter is the one this radio's DIV box drives
     /// (#637). Loaded once per lender rather than every frame.
@@ -410,6 +418,8 @@ pub struct SdroxideApp {
     sdrplay_devices: Vec<sdroxide_types::SdrPlayDevice>,
     /// Fobos SDRs found on the last Rescan.
     fobos_devices: Vec<sdroxide_types::FobosDevice>,
+    /// Perseus receivers found on the last Rescan, by ordinal.
+    perseus_devices: Vec<sdroxide_types::PerseusDevice>,
     /// The interface whose device list was last asked for, so switching to
     /// another one inside the open dialog asks for that one's — once, not
     /// every frame. `None` while the dialog is shut.
@@ -458,6 +468,12 @@ pub struct SdroxideApp {
     /// Result of the last PlutoSDR "Test connection".
     pluto_test_result: Option<TestOutcome>,
     seen_first_state: bool,
+    /// The decimations this screen's DEC chip has asked for and not yet seen
+    /// land. A change it did not ask for — `L SPECTRUM_SPAN` over rigctl,
+    /// another client — refits the view to the whole new span; one it did ask
+    /// for keeps the operator's zoom, as before. See `DecimAsks` and
+    /// `refit_on_outside_span_change` in `spectrum.rs`.
+    decim_asks: spectrum::DecimAsks,
     show_memories: bool,
     /// The RDS window. Opened from the RDS chip in the receive menu, which only
     /// appears on WFM.
@@ -875,7 +891,7 @@ pub struct SdroxideApp {
     adsb_tracks: crate::adsb_tracks::TrackBook,
     /// The DWD precipitation radar for the ADS-B map's WEATHER layer.
     adsb_wx: crate::adsb_wx::WxRadar,
-    /// Cloud and storm cells for the ADS-B map's CLOUDS and STORMS layers.
+    /// The cloud picture for the ADS-B map's CLOUDS layer.
     adsb_clouds: crate::adsb_clouds::CloudLayer,
     /// The note beside the 1090.000 chip after a gain save or recall, and
     /// when it was set.
@@ -894,6 +910,8 @@ pub struct SdroxideApp {
     adsb_log_week: bool,
     /// The lines the log showed last, for its chart on the right.
     adsb_log_shown: Vec<crate::adsb_log::Sighting>,
+    /// The station over time, sampled as the status arrives (chip GRAPHS).
+    adsb_graphs: crate::adsb_graphs::Graphs,
     /// The log shows only the aircraft in the live table now (today only).
     adsb_log_live: bool,
     /// AIS: the vessel table and everything the decoder is seeing, as the
@@ -1708,6 +1726,8 @@ impl SdroxideApp {
             cert_hold: false,
             radio_notice: None,
             sent_cfg: None,
+            levels_sent_at: 0.0,
+            floor_shift: std::cell::Cell::new(0.0),
             sent_uncovered: None,
             desired_cfg: None,
             desired_at: 0.0,
@@ -1751,6 +1771,7 @@ impl SdroxideApp {
             speech_voices: Vec::new(),
             alerts: alerts::AlertRuntime::station(load_alerts_settings(storage)),
             radio_cfg: None,
+            sdrplay_wide_rate_hz: None,
             div_lender: None,
             converter_edit_hz: None,
             range_edit: None,
@@ -1767,6 +1788,7 @@ impl SdroxideApp {
             hackrf_devices: Vec::new(),
             sdrplay_devices: Vec::new(),
             fobos_devices: Vec::new(),
+            perseus_devices: Vec::new(),
             iface_probed: None,
             soapy_devices: None,
             tci_test_result: None,
@@ -1792,6 +1814,7 @@ impl SdroxideApp {
             pluto_devices: Vec::new(),
             pluto_test_result: None,
             seen_first_state: false,
+            decim_asks: spectrum::DecimAsks::default(),
             show_memories: false,
             show_rds: false,
             show_drm: false,
@@ -1932,6 +1955,7 @@ impl SdroxideApp {
             adsb_log_day: None,
             adsb_log_week: false,
             adsb_log_shown: Vec::new(),
+            adsb_graphs: crate::adsb_graphs::Graphs::default(),
             adsb_log_live: false,
             ais_status: None,
             ais_map: crate::ais_map::AisMapState::default(),
@@ -2238,7 +2262,14 @@ impl SdroxideApp {
 
     /// Whether this radio is on the air — the tab strip's TX badge.
     pub(crate) fn tab_tx_on(&self) -> bool {
-        self.state.tx.ptt || self.state.tx.tune
+        self.state.tx.ptt_on() || self.state.tx.tune
+    }
+
+    /// Whether this radio is transmitting, by our doing or by its own: a
+    /// transceiver keyed at its microphone leaves our PTT alone, but its meters
+    /// are those of a transmission all the same.
+    pub(in crate::app) fn on_air(&self) -> bool {
+        self.tab_tx_on() || self.meters.as_ref().is_some_and(|m| m.tx.is_some())
     }
 
     /// Whether this radio's engine reported a lost connection — the tab
@@ -2671,6 +2702,15 @@ impl SdroxideApp {
     /// the top bar leaves its PTT out until the engine has said what it has.
     pub(in crate::app) fn tx_capable(&self) -> bool {
         self.caps.as_ref().is_some_and(|c| c.is_transmit_capable())
+    }
+
+    /// Whether the band/mode menu marks which modes transmit. Not transmitter
+    /// chrome, so the radio-only question is the right one here: the menu is
+    /// where a mode is *chosen*, each chip carries its own mode's answer, and
+    /// the mode in use has no say in what the others can do. On a radio that
+    /// cannot transmit at all, nothing is marked.
+    pub(in crate::app) fn marks_tx_modes(&self) -> bool {
+        self.tx_capable()
     }
 
     /// Whether the **station chrome** may offer a transmitter on this screen.

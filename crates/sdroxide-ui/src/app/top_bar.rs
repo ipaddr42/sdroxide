@@ -83,6 +83,35 @@ const SMETER_W: f32 = 250.0;
 /// and drawn from the same pair, so the box cannot be planned around a label
 /// it does not carry.
 const DIV_MODE_LABELS: [&str; 2] = ["CANCEL", "COMBINE"];
+/// What the SDRplay IF chip reads: the intermediate frequency itself, the
+/// axis the API names it on (`IF_ZERO`, `IF_1_620`). Measured and drawn from
+/// the same pair.
+const SDRPLAY_IF_ZERO_LABEL: &str = "IF 0";
+const SDRPLAY_IF_LOW_LABEL: &str = "IF 1.62M";
+
+/// The SDRplay SR chip's label: the rate in the fewest characters that name it
+/// exactly — `SR 2M`, `SR 62.5k`.
+fn sdrplay_rate_label(hz: f64) -> String {
+    let (v, unit) = if hz >= 1e6 { (hz / 1e6, "M") } else { (hz / 1e3, "k") };
+    let s = format!("{v:.3}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    format!("SR {s}{unit}")
+}
+
+/// Whether anything in the NR picker works on this receiver's audio: an
+/// engine, HUM or SK, DECRACKLE in NFM, MRC in SAM — each only where it acts.
+/// DE-EMPH is not counted: it is the receiver's match to the transmitter's
+/// pre-emphasis, on by default, not noise reduction.
+// Why: HDZ 2026-11-29: "der NR chip muss hell werden, wenn irgendwas in ihm an
+//      ist, auch ein Filter".
+fn nr_menu_works(rx: &sdroxide_types::RxState) -> bool {
+    use sdroxide_types::SamSideband as S;
+    rx.noise_reduction.is_on()
+        || rx.hum_filter
+        || rx.sk_filter
+        || (rx.mode == Mode::Nfm && rx.fm_decrackle)
+        || (rx.mode == Mode::Sam && matches!(rx.sam_sideband, S::Mrc | S::MrcNr | S::MrcMem))
+}
 
 /// Width of the sub-receiver box at its design size.
 const SUB_W: f32 = 404.0;
@@ -1051,7 +1080,7 @@ impl SdroxideApp {
         if tx_capable {
             let resp = crate::chrome::chip_hold_sized(
                 ui,
-                self.state.tx.ptt,
+                self.state.tx.ptt_on(),
                 RichText::new("PTT").size(STRIP_PTT_TEXT).strong(),
                 crate::theme::ALERT(),
                 Color32::WHITE,
@@ -1435,9 +1464,9 @@ impl SdroxideApp {
             let w = crate::chrome::chip_width(ui, PTT_LABEL, Some(PTT_TEXT)) + extra;
             let h = crate::chrome::chip_height(ui, Some(PTT_TEXT));
             let size = egui::vec2(w, h);
-            crate::chrome::chip_hold_sized(ui, self.state.tx.ptt, label, fill, ink, size)
+            crate::chrome::chip_hold_sized(ui, self.state.tx.ptt_on(), label, fill, ink, size)
         } else {
-            crate::chrome::chip_hold(ui, self.state.tx.ptt, label, fill, ink)
+            crate::chrome::chip_hold(ui, self.state.tx.ptt_on(), label, fill, ink)
         }
         .on_hover_text(PTT_HOLD_HINT);
         self.apply_held_ptt(&resp, cmds);
@@ -2470,6 +2499,7 @@ impl SdroxideApp {
         let (state, caps) = (&self.state, &self.caps);
         let stated = self.radio_cfg.as_ref().is_some_and(|c| !c.freq_ranges_rx.is_empty());
         let (conditions, daylight) = (self.band_conditions.as_ref(), self.daylight);
+        let station_tx = self.marks_tx_modes();
         let recent = &self.workplaces;
         let here = (Band::containing(state.active_freq_hz()), mode);
         let popup_id = egui::Popup::default_response_id(&btn);
@@ -2493,6 +2523,7 @@ impl SdroxideApp {
                 stated,
                 conditions,
                 daylight,
+                station_tx,
                 &mut probes,
                 cmds,
             );
@@ -2532,6 +2563,7 @@ impl SdroxideApp {
             stated,
             self.band_conditions.as_ref(),
             self.daylight,
+            self.marks_tx_modes(),
             &mut probes,
             cmds,
         );
@@ -2671,7 +2703,8 @@ impl SdroxideApp {
             front.push(&["SPAN 6144k"]);
         }
         if self.sdrplay_if_applies() {
-            front.push(&["ZERO IF", "LOW IF"]);
+            front.push(&["SR 62.5k", "SR 10M"]);
+            front.push(&[SDRPLAY_IF_ZERO_LABEL, SDRPLAY_IF_LOW_LABEL]);
         }
         rx_rows(
             ui,
@@ -2967,6 +3000,8 @@ impl SdroxideApp {
         if crate::chrome::chip(ui, now > 1, label).on_hover_text(hint).clicked() {
             let next = if now * 2 > max { 1 } else { now * 2 };
             cmds.push(Command::SetDecimation(next));
+            // Ours: the view keeps its zoom when this one lands.
+            self.decim_asks.push(next, ui.ctx().input(|i| i.time));
         }
     }
 
@@ -3021,14 +3056,29 @@ impl SdroxideApp {
         self.caps.as_ref().is_some_and(|c| c.driver == "sdrplay")
     }
 
-    /// ZERO IF / LOW IF: the RSP's IF arrangement, named as it stands. A click
-    /// switches to the other one, saves it and reopens the radio, as Apply in
-    /// Settings does: the service takes a new IF only at the start of a
-    /// session. From a rate wider than the low IF reaches, the click goes to
-    /// 2 Msps at the low IF. Greyed at LOW IF while an RSPduo runs both
-    /// tuners, which are at a low IF anyway.
+    /// IF 1.62M / IF 0: the RSP's intermediate frequency, as a switch. Lit
+    /// while the tuner runs at the 1.620 MHz low IF (the LO beside the band,
+    /// no DC spike, leakage or image mid-span), dark at an IF of 0 — direct
+    /// conversion. The label carries the value, so the dark state reads as
+    /// "no IF", the way `DEC off` and `AGC OFF` read beside it.
+    ///
+    /// A click switches, saves and reopens the radio, as Apply in Settings
+    /// does: the service takes a new IF only at the start of a session. From a
+    /// rate wider than the low IF reaches, the click goes to 2 Msps and
+    /// remembers the wide rate; the click back to IF 0 restores it. Greyed,
+    /// lit, while an RSPduo runs both tuners, which are at the low IF anyway.
     // Why: HDZ 2026-11-13: "im Panel wäre noch Platz für einen Chip zeroIF".
+    // Why: HDZ 2026-11-29: ZERO IF on a dark chip read as "zero IF off" — "das
+    //      finde ich nicht gui konsistent"; and LOW IF names no antipode of
+    //      zero ("low impliziert low high"). The API's own axis is the IF in
+    //      kHz (`IF_ZERO`, `IF_1_620`), so the chip names that value.
+    //      Rejected: cycling 0 → 450k → 1.62M → 2.048M — each IF is pinned to
+    //      an ADC clock and filter, so the steps would retune the span behind
+    //      the operator's back (that is the SR chip's job).
+    // Why: HDZ 2026-11-29: "mit dem umschalten der zf geht er immer auf 2ms
+    //      zurück und dann ist das breitbandige zurückschalten etwas nervig".
     fn sdrplay_if_chip(&mut self, ui: &mut egui::Ui, cmds: &mut Vec<Command>) {
+        use sdroxide_types::SdrPlayConfig;
         if !self.sdrplay_if_applies() {
             return;
         }
@@ -3038,28 +3088,105 @@ impl SdroxideApp {
         let Some(sp) = self.radio_cfg.as_ref().map(|r| r.sdrplay.clone()) else { return };
         let dual = sp.wants_dual_tuner();
         let low = dual || sp.runs_low_if();
-        let label = if low { "LOW IF" } else { "ZERO IF" };
+        let label = if low { SDRPLAY_IF_LOW_LABEL } else { SDRPLAY_IF_ZERO_LABEL };
         let resp = ui
             .add_enabled_ui(!dual, |ui| crate::chrome::chip(ui, low, label))
             .inner
-            // At zero IF the hint says what to do about it.
-            // Why: HDZ 2026-11-13: "mach das Tooltip mit reduce bandwidth to 2
-            //      to use low IF, avoiding signal artifacts".
             .on_hover_text(if low {
-                tr!("topbar-sdrplay-if-low-hint")
+                tr!("topbar-sdrplay-if-on-hint")
             } else {
-                tr!("topbar-sdrplay-if-zero-hint")
+                tr!("topbar-sdrplay-if-off-hint")
             })
             .on_disabled_hover_text(tr!("topbar-sdrplay-if-dual"));
         if resp.clicked()
             && let Some(cfg) = self.radio_cfg.as_mut()
         {
+            let sp = &mut cfg.sdrplay;
             if low {
-                cfg.sdrplay.low_if = false;
+                match self.sdrplay_wide_rate_hz.take() {
+                    // Back to the span left behind: past 2 Msps the tuner can
+                    // only run at IF 0, so the low-IF wish may stay as it is
+                    // and comes back by itself on a rate it reaches.
+                    Some(wide) if wide > SdrPlayConfig::LOW_IF_MAX_HZ => sp.sample_rate_hz = wide,
+                    _ => sp.low_if = false,
+                }
             } else {
-                cfg.sdrplay.low_if = true;
-                cfg.sdrplay.sample_rate_hz =
-                    cfg.sdrplay.sample_rate_hz.min(sdroxide_types::SdrPlayConfig::LOW_IF_MAX_HZ);
+                if sp.sample_rate_hz > SdrPlayConfig::LOW_IF_MAX_HZ {
+                    self.sdrplay_wide_rate_hz = Some(sp.sample_rate_hz);
+                }
+                sp.low_if = true;
+                sp.sample_rate_hz = sp.sample_rate_hz.min(SdrPlayConfig::LOW_IF_MAX_HZ);
+                if sp.bw_khz > SdrPlayConfig::DUAL_MAX_BW_KHZ {
+                    sp.bw_khz = 0;
+                }
+            }
+            cmds.push(Command::SetRadioConfig { cfg: Box::new(cfg.clone()), reopen: true });
+        }
+    }
+
+    /// SR: the RSP's sample rate — the span of the whole panadapter — on the
+    /// panel, as SDRuno keeps SR beside IF MODE on its main panel. Click for
+    /// the next wider rate, right-click for the next narrower; either saves it
+    /// and reopens the radio, like Sample rate in Settings → Radio. The ladder
+    /// is the one Settings offers: the single-tuner one, or the short one an
+    /// RSPduo has with both tuners running. Past 2 Msps the tuner runs at IF 0
+    /// and the IF chip goes dark by itself; back at 2 Msps or below, the low
+    /// IF returns if it was asked for. A filter set wider than the new rate
+    /// goes back to auto rather than alias.
+    ///
+    /// Unlit, like the ELAD's SPAN chip: a rate is a value, not a switch.
+    // Why: HDZ 2026-11-29: "wäre die auflösung im bedienpanel eigentlich nicht
+    //      eine wünschenswerte zusätzliche option … wie war das eigentlich bei
+    //      sdr uno gelöst"; "ja mach, dann ist es wenigstens bequem von vorne
+    //      zu bedienen".
+    fn sdrplay_rate_chip(&mut self, ui: &mut egui::Ui, cmds: &mut Vec<Command>) {
+        use sdroxide_types::SdrPlayConfig;
+        if !self.sdrplay_if_applies() {
+            return;
+        }
+        if self.radio_cfg.is_none() {
+            self.radio_cfg = self.ctrl.radio_config();
+        }
+        let Some(sp) = self.radio_cfg.as_ref().map(|r| r.sdrplay.clone()) else { return };
+        let rates: &[f64] = if sp.wants_dual_tuner() {
+            &SdrPlayConfig::DUAL_SAMPLE_RATES
+        } else {
+            &SdrPlayConfig::SAMPLE_RATES
+        };
+        let now = sp.sample_rate_hz;
+        let resp = crate::chrome::chip(ui, false, sdrplay_rate_label(now))
+            .on_hover_text(tr!("topbar-sdrplay-rate-hint"));
+        let at = rates.iter().position(|&r| (r - now).abs() < 1.0);
+        let n = rates.len();
+        // A rate off the ladder (set elsewhere) steps to the nearest rung in
+        // the direction asked, not to the ladder's start.
+        let next = if resp.clicked() {
+            Some(
+                rates[at.map_or_else(
+                    || rates.iter().position(|&r| r > now + 1.0).unwrap_or(0),
+                    |i| (i + 1) % n,
+                )],
+            )
+        } else if resp.secondary_clicked() {
+            Some(
+                rates[at.map_or_else(
+                    || rates.iter().rposition(|&r| r < now - 1.0).unwrap_or(n - 1),
+                    |i| (i + n - 1) % n,
+                )],
+            )
+        } else {
+            None
+        };
+        if let Some(rate) = next
+            && (rate - now).abs() >= 1.0
+            && let Some(cfg) = self.radio_cfg.as_mut()
+        {
+            // A rate chosen here is the operator's span now; the one the IF
+            // chip remembered is stale.
+            self.sdrplay_wide_rate_hz = None;
+            cfg.sdrplay.sample_rate_hz = rate;
+            if cfg.sdrplay.bw_khz != 0 && f64::from(cfg.sdrplay.bw_khz) * 1000.0 > rate {
+                cfg.sdrplay.bw_khz = 0;
             }
             cmds.push(Command::SetRadioConfig { cfg: Box::new(cfg.clone()), reopen: true });
         }
@@ -3185,6 +3312,7 @@ impl SdroxideApp {
             }
             self.decim_chip(ui, cmds);
             self.elad_bw_chip(ui, cmds);
+            self.sdrplay_rate_chip(ui, cmds);
             self.sdrplay_if_chip(ui, cmds);
             // A cycling chip rather than a combo: a combo inside a menu
             // opens a second popup layer, and clicking it counts as
@@ -3447,10 +3575,16 @@ impl SdroxideApp {
                         }
                         None => tr!("topbar-noise-reduction-off-click-switch").to_string(),
                     };
-                    let lit =
-                        nr.is_on() || self.state.rx[0].sk_filter || self.state.rx[0].hum_filter;
+                    let lit = nr_menu_works(&self.state.rx[0]);
                     if crate::chrome::chip(ui, lit, "NR").on_hover_text(hover).clicked() {
-                        let next = nr.next();
+                        let next = if nr.is_on() {
+                            nr.next()
+                        } else {
+                            self.view.nr_last.unwrap_or(NrLevel::RnnLow)
+                        };
+                        if next.is_on() {
+                            self.view.nr_last = Some(next);
+                        }
                         self.state.rx[0].noise_reduction = next; // optimistic echo
                         cmds.push(Command::SetNoiseReduction { rx: RxId::Main, level: next });
                     }
@@ -3913,13 +4047,12 @@ impl SdroxideApp {
             Some(e) => tr!("topbar-nr-hover", strength = nr.tr(), engine = e.name()),
             None => tr!("topbar-noise-reduction-voice-off-click").to_string(),
         };
-        // Lit while anything in its picker works on the audio — an engine, or
-        // SK or HUM on their own — so a filter left running is never hidden
-        // behind a dark chip.
+        // Lit while anything in its picker works on the audio (see
+        // [`nr_menu_works`]), so a filter left running is never hidden behind
+        // a dark chip.
         // Why: HDZ 2026-11-10: "NR muss leuchten, wenn SK an ist, nicht aus
         //      lassen".
-        let rx = self.state.rx[0];
-        let lit = nr.is_on() || rx.sk_filter || rx.hum_filter;
+        let lit = nr_menu_works(&self.state.rx[0]);
         let btn = crate::chrome::chip(ui, lit, "NR").on_hover_text(hover);
 
         let popup_id = egui::Popup::default_response_id(&btn);
@@ -4374,7 +4507,13 @@ impl SdroxideApp {
     /// to inline this rather than open it as a popup — see [`Self::rx_controls`].
     fn nr_controls(&mut self, ui: &mut egui::Ui, cmds: &mut Vec<Command>) {
         let nr = self.state.rx[0].noise_reduction;
+        // From Off, an engine or a strength picks up the level that ran last;
+        // with none, the least (Low, on RNNoise for a strength).
+        let base = if nr.is_on() { nr } else { self.view.nr_last.unwrap_or(NrLevel::Off) };
         let pick = |app: &mut Self, cmds: &mut Vec<Command>, level: NrLevel| {
+            if level.is_on() {
+                app.view.nr_last = Some(level);
+            }
             app.state.rx[0].noise_reduction = level; // optimistic echo
             cmds.push(Command::SetNoiseReduction { rx: RxId::Main, level });
         };
@@ -4392,7 +4531,7 @@ impl SdroxideApp {
                     .on_hover_text(e.name())
                     .clicked()
                 {
-                    pick(self, cmds, nr.with_engine(e));
+                    pick(self, cmds, base.with_engine(e));
                 }
             }
         });
@@ -4404,7 +4543,7 @@ impl SdroxideApp {
                 // on RNNoise, which is what reaching for "Med" on a dead chip
                 // means.
                 if crate::chrome::chip(ui, nr.strength() == Some(st), st.tr()).clicked() {
-                    pick(self, cmds, nr.with_strength(st));
+                    pick(self, cmds, base.with_strength(st));
                 }
             }
         });
@@ -4424,20 +4563,38 @@ impl SdroxideApp {
                 self.state.rx[0].hum_filter = !rx.hum_filter; // optimistic echo
                 cmds.push(Command::SetHumFilter { rx: RxId::Main, on: !rx.hum_filter });
             }
-        });
-
-        // SK in a row of its own, under its own caption: it has five settings
-        // and a reset, and sharing HUM's row wrapped them across two lines.
-        // Why: HDZ 2026-11-10: "mach nach HUM einen Absatz, denn das SK-Thema
-        //      eine eigene Reihe".
-        crate::chrome::menu_caption(ui, &tr!("topbar-sk-filter-caption"));
-        ui.horizontal_wrapped(|ui| {
-            let rx = self.state.rx[0];
+            // SK beside HUM: with its settings gone it is one switch like HUM,
+            // and the row of its own it had for them has nothing left to hold.
+            // Why: HDZ 2026-11-29: "der kann nur mit dieser einstellung zu
+            //      Filter kommen".
             // SK: the panadapter's kurtosis guide as a filter curve on the
-            // audio, with its time constant beside it while it runs.
+            // audio. One switch with one recipe — the `SK_FILTER_DEFAULT_*`
+            // values, sent whole every time it goes on, so a mode profile
+            // saved from the old row with other values is brought onto the
+            // recipe by the first click.
             // Why: HDZ 2026-11-10: "quasi ein SK-Autofilter … tau einstellbar,
             //      0.1 ist gut".
-            let send = |cmds: &mut Vec<Command>, on: bool, r: &sdroxide_types::RxState| {
+            // Why: HDZ 2026-11-29: "den sk filter vereinfachen, der ist zu
+            //      kompliziert, ich denke wir kreieren einen preset nur mit
+            //      diesen parametern" — τ, open, close, width, after NR, boost
+            //      and the four preset slots left the row; "tooltip nimm HDZ
+            //      raus".
+            if crate::chrome::chip(ui, rx.sk_filter, "SK")
+                .on_hover_text(tr!("topbar-sk-filter-hint"))
+                .clicked()
+            {
+                let on = !rx.sk_filter;
+                let r = &mut self.state.rx[0]; // optimistic echo
+                r.sk_filter = on;
+                if on {
+                    r.sk_filter_tau_s = sdroxide_types::SK_FILTER_DEFAULT_TAU_S;
+                    r.sk_filter_open_s = sdroxide_types::SK_FILTER_DEFAULT_OPEN_S;
+                    r.sk_filter_close_s = sdroxide_types::SK_FILTER_DEFAULT_CLOSE_S;
+                    r.sk_filter_width = sdroxide_types::SK_FILTER_DEFAULT_WIDTH;
+                    r.sk_filter_after_nr = sdroxide_types::SK_FILTER_DEFAULT_AFTER_NR;
+                    r.sk_filter_boost_db = sdroxide_types::SK_FILTER_DEFAULT_BOOST_DB;
+                }
+                let r = *r;
                 cmds.push(Command::SetSkFilter {
                     rx: RxId::Main,
                     on,
@@ -4447,162 +4604,7 @@ impl SdroxideApp {
                     width: r.sk_filter_width,
                     after_nr: r.sk_filter_after_nr,
                     boost_db: r.sk_filter_boost_db,
-                })
-            };
-            if crate::chrome::chip(ui, rx.sk_filter, "SK")
-                .on_hover_text(tr!("topbar-sk-filter-hint"))
-                .clicked()
-            {
-                self.state.rx[0].sk_filter = !rx.sk_filter; // optimistic echo
-                send(cmds, !rx.sk_filter, &rx);
-            }
-            if rx.sk_filter {
-                // tau, then open and close: three fields, each with its word
-                // in front, so the row reads "SK τ 0.10 s auf 0.01 s zu 1.00 s".
-                type Field = fn(&mut sdroxide_types::RxState) -> &mut f32;
-                let fields: [(String, String, (f32, f32), f32, Field); 3] = [
-                    (
-                        "τ".to_string(),
-                        tr!("topbar-sk-filter-tau-hint"),
-                        sdroxide_types::SK_FILTER_TAU_RANGE_S,
-                        0.01,
-                        |r| &mut r.sk_filter_tau_s,
-                    ),
-                    (
-                        tr!("topbar-sk-filter-open"),
-                        tr!("topbar-sk-filter-open-hint"),
-                        sdroxide_types::SK_FILTER_OPEN_RANGE_S,
-                        0.002,
-                        |r| &mut r.sk_filter_open_s,
-                    ),
-                    (
-                        tr!("topbar-sk-filter-close"),
-                        tr!("topbar-sk-filter-close-hint"),
-                        sdroxide_types::SK_FILTER_CLOSE_RANGE_S,
-                        0.01,
-                        |r| &mut r.sk_filter_close_s,
-                    ),
-                ];
-                for (label, hint, (lo, hi), speed, field) in fields {
-                    ui.label(label).on_hover_text(&hint);
-                    let mut v = *field(&mut self.state.rx[0]);
-                    let resp = ui
-                        .add(
-                            DragValue::new(&mut v)
-                                .range(lo..=hi)
-                                .speed(speed)
-                                .fixed_decimals(if hi <= 1.0 { 3 } else { 2 })
-                                .suffix(" s"),
-                        )
-                        .on_hover_text(&hint);
-                    if resp.changed() {
-                        *field(&mut self.state.rx[0]) = v; // optimistic echo
-                        let r = self.state.rx[0];
-                        send(cmds, true, &r);
-                    }
-                }
-                // How wide the mask is smoothed, in bins either side (one bin
-                // is about 47 Hz at 48 kHz), and where in the chain it runs.
-                // Why: HDZ 2026-11-10: "die Breite ist aktuell 1? mach die auch
-                //      wählbar … und mache noch Variante B (Reihung) gedreht".
-                ui.label(tr!("topbar-sk-filter-width"))
-                    .on_hover_text(tr!("topbar-sk-filter-width-hint"));
-                let mut w = rx.sk_filter_width;
-                if ui
-                    .add(
-                        DragValue::new(&mut w)
-                            .range(0..=sdroxide_types::SK_FILTER_MAX_WIDTH)
-                            .prefix("±"),
-                    )
-                    .on_hover_text(tr!("topbar-sk-filter-width-hint"))
-                    .changed()
-                {
-                    self.state.rx[0].sk_filter_width = w; // optimistic echo
-                    let r = self.state.rx[0];
-                    send(cmds, true, &r);
-                }
-                let after = rx.sk_filter_after_nr;
-                if crate::chrome::chip(ui, after, tr!("topbar-sk-filter-after-nr"))
-                    .on_hover_text(tr!("topbar-sk-filter-after-nr-hint"))
-                    .clicked()
-                {
-                    self.state.rx[0].sk_filter_after_nr = !after; // optimistic echo
-                    let r = self.state.rx[0];
-                    send(cmds, true, &r);
-                }
-                // The boost: behind NR the filter sits behind the AGC too, and
-                // what it takes away stays away. Ahead of the AGC the AGC puts
-                // it back, so the field greys out there.
-                // Why: HDZ 2026-11-13: "beim SK würde ich gerne einen kleinen
-                //      Lautstärke-Booster noch dazu haben".
-                let (lo, hi) = sdroxide_types::SK_FILTER_BOOST_RANGE_DB;
-                let mut b = rx.sk_filter_boost_db;
-                let resp = ui
-                    .add_enabled(
-                        after,
-                        DragValue::new(&mut b)
-                            .range(lo..=hi)
-                            .speed(0.2)
-                            .fixed_decimals(0)
-                            .prefix("+")
-                            .suffix(" dB"),
-                    )
-                    .on_hover_text(tr!("topbar-sk-filter-boost-hint"))
-                    .on_disabled_hover_text(tr!("topbar-sk-filter-boost-before-nr"));
-                if resp.changed() {
-                    self.state.rx[0].sk_filter_boost_db = b; // optimistic echo
-                    let r = self.state.rx[0];
-                    send(cmds, true, &r);
-                }
-                // Back to the recipe the filter started from: τ 0.1 s, open
-                // 0.01 s, close 1 s, width ±1, ahead of NR.
-                // Why: HDZ 2026-11-10: "mach einen Reset dran für Defaults".
-                let side = defaults_chip_side(ui);
-                if crate::chrome::chip_reset(ui, egui::vec2(side, side))
-                    .on_hover_text(tr!("topbar-sk-filter-reset-hint"))
-                    .clicked()
-                {
-                    let r = &mut self.state.rx[0];
-                    r.sk_filter_tau_s = sdroxide_types::SK_FILTER_DEFAULT_TAU_S;
-                    r.sk_filter_open_s = sdroxide_types::SK_FILTER_DEFAULT_OPEN_S;
-                    r.sk_filter_close_s = sdroxide_types::SK_FILTER_DEFAULT_CLOSE_S;
-                    r.sk_filter_width = sdroxide_types::SK_FILTER_DEFAULT_WIDTH;
-                    r.sk_filter_after_nr = sdroxide_types::SK_FILTER_DEFAULT_AFTER_NR;
-                    r.sk_filter_boost_db = sdroxide_types::SK_FILTER_DEFAULT_BOOST_DB;
-                    let r = *r;
-                    send(cmds, true, &r);
-                }
-                // Three presets: a click loads one, a right-click stores what
-                // the row is set to now. Lit while the row matches it.
-                // Why: HDZ 2026-11-10: "mach drei Presets, das wäre einer,
-                //      weitere zwei folgen".
-                for slot in 0..crate::view::SK_PRESETS {
-                    let p = self.view.sk_preset(slot);
-                    let now = crate::view::SkPreset::of(&self.state.rx[0]);
-                    let values = format!(
-                        "τ {:.2} s · {} {:.3} s · {} {:.2} s · ±{} · {}",
-                        p.tau_s,
-                        tr!("topbar-sk-filter-open"),
-                        p.open_s,
-                        tr!("topbar-sk-filter-close"),
-                        p.close_s,
-                        p.width,
-                        if p.after_nr {
-                            tr!("topbar-sk-filter-after-nr")
-                        } else {
-                            tr!("topbar-sk-filter-before-nr")
-                        },
-                    );
-                    let resp = crate::chrome::chip(ui, now == p, format!("{}", slot + 1))
-                        .on_hover_text(tr!("topbar-sk-preset-hint", values = values));
-                    if resp.clicked() {
-                        p.apply(&mut self.state.rx[0]); // optimistic echo
-                        let r = self.state.rx[0];
-                        send(cmds, true, &r);
-                    } else if resp.secondary_clicked() {
-                        self.view.set_sk_preset(slot, now);
-                    }
-                }
+                });
             }
         });
 
@@ -4646,49 +4648,53 @@ impl SdroxideApp {
             });
         });
 
-        // SAM's sidebands: its own row, one of four, greyed out outside SAM.
+        // SAM: its own row, greyed out outside SAM. One switch and one rail.
+        // MRC on is MRC+NR, with the pattern memory added as far as Grad says;
+        // off is classic SAM (both sidebands, equal weight). Grad 0 runs
+        // MRC+NR itself, so the memory's 0.5 s look-ahead is not paid while
+        // nothing is filled: the rail crossing 0 swaps MRC+NR and MRC+MEM.
+        // DSB as a choice of its own, USB, LSB, plain MRC and the τ steps left
+        // the row; the engine keeps every mode, so a state saved on one of
+        // them still plays and shows MRC off until it is clicked.
         // Why: HDZ 2026-11-16: "die SAM-Implementation ist nicht gut, machst du
-        //      das als Toggle-Knopf"; "das MRC klang gut"; later the same day
-        //      "neben SAM MRC noch SAM USB und SAM LSB, damit wir da alle SAM-
-        //      Varianten haben", and τ fixed ("0.2 sek wäre universell").
+        //      das als Toggle-Knopf"; "0.2 sek wäre universell".
+        // Why: HDZ 2026-11-29: "ich benutze dsb, usb, lsb eigentlich nie,
+        //      mrc-NR und MRCMEM sind doch durch den amount regler ineinander
+        //      geführt"; "je einfacher desto besser, weil die leute klicken
+        //      meist nur einen filter ein und aus, und wenn er hilft ist es gut".
         crate::chrome::menu_caption(ui, &tr!("topbar-sam-sideband"));
         let sam = self.state.rx[0].mode == Mode::Sam;
         ui.add_enabled_ui(sam, |ui| {
             ui.horizontal_wrapped(|ui| {
                 use sdroxide_types::SamSideband as S;
-                let (now, tau) = (self.state.rx[0].sam_sideband, self.state.rx[0].sam_mrc_tau_s);
+                let now = self.state.rx[0].sam_sideband;
+                let boost = self.state.rx[0].sam_mem_boost;
+                let on = matches!(now, S::Mrc | S::MrcNr | S::MrcMem);
+                let with_memory = |b: f32| if b > 0.0 { S::MrcMem } else { S::MrcNr };
                 let mut want = None;
-                for sb in S::ALL {
-                    let (label, hint) = match sb {
-                        S::Both => (tr!("topbar-sam-dsb"), tr!("topbar-sam-dsb-hint")),
-                        S::Mrc => (tr!("topbar-sam-mrc-chip"), tr!("topbar-sam-mrc-hint")),
-                        S::Upper => (tr!("topbar-sam-usb"), tr!("topbar-sam-usb-hint")),
-                        S::Lower => (tr!("topbar-sam-lsb"), tr!("topbar-sam-lsb-hint")),
-                    };
-                    if crate::chrome::chip(ui, now == sb, label).on_hover_text(hint).clicked()
-                        && now != sb
-                    {
-                        want = Some((sb, tau));
-                    }
+                if crate::chrome::chip(ui, on, tr!("topbar-sam-mrc-chip"))
+                    .on_hover_text(tr!("topbar-sam-mrc-hint"))
+                    .clicked()
+                {
+                    want = Some(if on { S::Both } else { with_memory(boost) });
                 }
-                // MRC's averaging time, three steps, live only in MRC.
-                ui.separator();
-                ui.add_enabled_ui(now == S::Mrc, |ui| {
-                    for (t, label) in sdroxide_types::SAM_MRC_TAU_CHOICES_S.into_iter().zip([
-                        tr!("topbar-sam-tau-short"),
-                        tr!("topbar-sam-tau-mid"),
-                        tr!("topbar-sam-tau-long"),
-                    ]) {
-                        if crate::chrome::chip(ui, tau == t, label)
-                            .on_hover_text(tr!("topbar-sam-tau-hint"))
-                            .clicked()
-                            && tau != t
-                        {
-                            want = Some((now, t));
+                ui.add_enabled_ui(on, |ui| {
+                    let (lo, hi) = sdroxide_types::SAM_MEM_BOOST_RANGE;
+                    let mut b = boost;
+                    ui.label(tr!("topbar-sam-mem-boost"));
+                    if crate::chrome::slider(ui, Slider::new(&mut b, lo..=hi).fixed_decimals(1))
+                        .on_hover_text(tr!("topbar-sam-mem-boost-hint"))
+                        .changed()
+                    {
+                        self.state.rx[0].sam_mem_boost = b; // optimistic echo
+                        cmds.push(Command::SetSamMemBoost { rx: RxId::Main, boost: b });
+                        if with_memory(b) != now {
+                            want = Some(with_memory(b));
                         }
                     }
                 });
-                if let Some((sideband, tau_s)) = want {
+                if let Some(sideband) = want {
+                    let tau_s = sdroxide_types::SAM_MRC_DEFAULT_TAU_S;
                     let r = &mut self.state.rx[0]; // optimistic echo
                     r.sam_sideband = sideband;
                     r.sam_mrc_tau_s = tau_s;
@@ -5113,8 +5119,9 @@ impl SdroxideApp {
                     if crate::chrome::chip(ui, on == want, label)
                         .on_hover_text(tr!("topbar-hermes-lite-pa"))
                         .clicked()
-                        && on != want
                     {
+                        // Sent even when already in force: that is how the
+                        // band's current setting is pinned for the band.
                         self.state.pa_enable = Some(want); // optimistic echo
                         cmds.push(Command::SetPa(want));
                     }
@@ -5218,7 +5225,41 @@ impl SdroxideApp {
             AtuStatus::Failed => tr!("topbar-atu-failed"),
             AtuStatus::Aborted => tr!("topbar-atu-aborted"),
         };
-        ui.label("ATU").on_hover_text(tr!("topbar-atu-built-in-tuner", state = state));
+        let mut hover = format!("{}", tr!("topbar-atu-built-in-tuner", state = state));
+        if atu.reg7_supported {
+            if let Some(reg7) = atu.reg7_status {
+                let meaning = match reg7 {
+                    0x00 => "Idle / operation complete",
+                    0x01 => "Tune command accepted",
+                    0x02 => "Bypass command accepted",
+                    0x04 => "Bypass pulse active",
+                    0x05 => "Tune preparation; waiting for tuner KEY",
+                    0x08 => "Tune result confirmation; RF withdrawn",
+                    0xEE => "Tuner requests an RF carrier",
+                    0xFA => "Tune failed: AH-4 KEY input disconnected",
+                    0xFB => "Tune failed: KEY did not go low within 600 ms",
+                    0xFC => "Tune failed: AH-4 failure pulse detected",
+                    0xFD => "Tune failed: tuner operation timed out (4 s)",
+                    _ => "Unknown Reg7 status",
+                };
+                let freshness = if atu.reg7_fresh { "fresh" } else { "stale" };
+                hover.push_str(&format!("\nReg7: 0x{reg7:02X} — {meaning} ({freshness})"));
+            } else {
+                hover.push_str("\nReg7: unavailable");
+            }
+        }
+        if let Some(error) = atu.command_error {
+            let message = match error {
+                sdroxide_types::AtuCommandError::Rejected => {
+                    "Host rejected the command before the I2C write"
+                }
+                sdroxide_types::AtuCommandError::DeliveryFailed => {
+                    "Host could not deliver or confirm the I2C write"
+                }
+            };
+            hover.push_str(&format!("\nCommand delivery: {message}"));
+        }
+        ui.label("ATU").on_hover_text(hover);
         let tuning = atu.status == AtuStatus::Tuning;
         let matched = atu.enabled && atu.status == AtuStatus::Tuned;
         let label = if tuning { ATU_TUNING_LABEL } else { ATU_TUNE_LABEL };
@@ -5331,9 +5372,22 @@ impl SdroxideApp {
             // AGC chip: a combo inside a menu opens a second popup layer, and
             // clicking it counts as "outside" and closes the menu it was
             // opened from. Two settings is hardly a walk.
+            //
+            // Lit in both modes, by the AGC chip's rule: lit is a filter at
+            // work, and the box exists only while one runs. Neither mode is an
+            // "off", so neither may look like one; the hint names the mode
+            // the chip shows and what a click turns it into.
+            // Why: HDZ 2026-11-29, on the IF chip that read ZERO IF dark and
+            //      then on this one, COMBINE lit and CANCEL dark: "das finde
+            //      ich nicht gui konsistent"; "dann mach den anderen chip auch
+            //      heile".
             let combine = mode == DiversityMode::Combine;
-            if crate::chrome::chip(ui, combine, DIV_MODE_LABELS[usize::from(combine)])
-                .on_hover_text(tr!("topbar-what-second-aerial-click-swap"))
+            if crate::chrome::chip(ui, true, DIV_MODE_LABELS[usize::from(combine)])
+                .on_hover_text(if combine {
+                    tr!("topbar-div-combine-hint")
+                } else {
+                    tr!("topbar-div-cancel-hint")
+                })
                 .clicked()
             {
                 self.div_edit(cmds, DIV_MODE_ELEMENT, f64::from(u8::from(!combine)));
@@ -5508,10 +5562,10 @@ impl SdroxideApp {
         let label = RichText::new(tr!("topbar-ptt")).size(15.0).strong();
         // Tinted only while idle: keyed, the chip fills red and the label
         // needs its white ink (`chip_enabled_tinted` is the precedent).
-        let label = if tx.ptt { label } else { label.color(crate::theme::ALERT()) };
+        let label = if tx.ptt_on() { label } else { label.color(crate::theme::ALERT()) };
         if crate::chrome::chip_accent_sized(
             ui,
-            tx.ptt,
+            tx.ptt_on(),
             label,
             crate::theme::ALERT(),
             Color32::WHITE,
@@ -7026,7 +7080,10 @@ impl SdroxideApp {
             // stays on and aims where the hand left it (#642, HDZ 2026-11-12).
             // The rails always show the level in force; the shift FIT carries
             // stands beside them.
-            let (mut floor, mut ceil) = (self.view.db_floor, self.view.db_ceil);
+            // The floor as drawn: the engine moves it with the resolution (see
+            // `floor_shift_db`), and the rail follows as if moved by hand.
+            let moved = self.floor_shift_db(ui.input(|i| i.time));
+            let (mut floor, mut ceil) = (self.view.db_floor + moved, self.view.db_ceil);
             let (fit_on, shift) = (self.view.auto_fit, self.view.fit_shift());
             let db = |v: f64| format!("{v:.0} dB");
             if wf_rail(
@@ -7040,7 +7097,7 @@ impl SdroxideApp {
             )
             .changed()
             {
-                self.view.set_levels_by_hand(floor, self.view.db_ceil);
+                self.view.set_levels_by_hand(floor - moved, self.view.db_ceil);
             }
             if wf_rail(
                 ui,
@@ -9109,7 +9166,7 @@ fn stepped_hz(cur: f64, step: f64, snap: bool) -> f64 {
     hz.max(0.0)
 }
 
-/// The band + mode + digital chip rows: the body of the band/mode popup.
+/// The band grid and the tabbed mode grid: the body of the band/mode popup.
 ///
 /// A free function taking the state it draws from, rather than a method, so a
 /// test can lay the whole menu out on a phone-sized viewport without an app
@@ -9128,165 +9185,227 @@ fn band_mode_menu(
     // solar window has been opened once, and colours nothing.
     conditions: Option<&sdroxide_solar::BandConditions>,
     daylight: bool,
+    // Whether this station can transmit at all. Without it the mode chips
+    // carry no TX/RX edge and the legend is left out: on a receiver nothing
+    // transmits, and a menu of grey edges would only be noise.
+    station_tx: bool,
     // The PROBES row: lit chips in, the clicked one out.
     probes: &mut ProbeRow,
     cmds: &mut Vec<Command>,
 ) {
     crate::chrome::menu_caption(ui, &tr!("topbar-band"));
     let digital = mode.is_digital();
-    ui.horizontal_wrapped(|ui| {
-        for b in Band::ALL {
-            // A band the station's own band plan does not give this region gets
-            // no button: 4 m is Region 1's alone and 1.25 m and 33 cm are the
-            // Americas', and offering an operator a button that tunes outside
-            // their own allocation — out of band, and with `tx_ham_only` set,
-            // straight into a transmit lockout — would be offering them
-            // something their licence has not got. GEN is the one bandless entry
-            // that stays: it is the absence of a band.
-            if b != Band::Gen && b.edges().is_none() {
-                continue;
-            }
-            let std_hz = if digital { digi_freq_for_band(mode, b) } else { None };
-            let digi_hz = band_chip_dial(mode, b, std_hz);
-            // A radio that publishes no tuning range keeps every band button:
-            // `may_rx_span` reads an empty range list as "the driver didn't
-            // say", and greying out the whole bar would be a worse guess than
-            // offering a band the radio turns out not to reach. Any *overlap*
-            // is enough — a receiver that reaches into the band without
-            // reaching either end of it still has the band (issue #272).
-            let enabled =
-                caps.is_none_or(|c| b.edges().is_none_or(|(lo, hi)| c.may_rx_span(lo, hi)));
-            let active = match std_hz {
-                Some(hz) => (state.active_freq_hz() - hz).abs() < 500.0,
-                None => state.band == b,
-            };
-            // The published forecast, where there is one. Colour only: the
-            // chip still says what band it is, and a band nothing is published
-            // about — 160 m, 60 m, and everything above 10 m — looks exactly
-            // as it did before rather than being given a verdict it has not
-            // got. The words, the source and the age are in the tooltip.
-            let verdict = conditions.and_then(|c| c.for_band(b, daylight));
-            let tint = verdict
-                .map(sdroxide_solar::BandRating::of)
-                .and_then(crate::app::bands::rating_color);
-            let resp = crate::chrome::chip_enabled_tinted(
-                ui,
-                enabled,
-                active,
-                b.label(),
-                tint,
-                std_hz.is_some(),
-            );
-            let resp = match verdict {
-                Some(v) => resp.on_hover_text(tr!(
-                    "topbar-band-forecast",
-                    band = b.label(),
-                    verdict = v.to_string(),
-                    time = if daylight { "day" } else { "night" }
-                )),
-                None => resp,
-            };
-            // A chip that cannot be pressed has to say why. A band greyed out
-            // with no explanation is what issue #272 was: an HF-plus-6 m
-            // transceiver whose receive range said HF, and one dead button with
-            // nothing on screen naming the range or where it came from.
-            let resp = if enabled {
-                resp
-            } else {
-                resp.on_disabled_hover_text(disabled_band_reason(b, caps, ranges_stated))
-            };
-            if resp.clicked() {
-                match digi_hz {
-                    Some(hz) => cmds.push(Command::SetVfo { vfo: state.active_vfo, hz }),
-                    None => cmds.push(Command::SetBand(b)),
-                }
+    // A band the station's own band plan does not give this region gets no
+    // button: 4 m is Region 1's alone and 1.25 m and 33 cm are the Americas',
+    // and offering an operator a button that tunes outside their own
+    // allocation — out of band, and with `tx_ham_only` set, straight into a
+    // transmit lockout — would be offering them something their licence has
+    // not got. GEN is the one bandless entry that stays: it is the absence of
+    // a band.
+    let shown: Vec<Band> =
+        Band::ALL.into_iter().filter(|&b| b == Band::Gen || b.edges().is_some()).collect();
+    // HF and VHF-and-up on rows of their own, every chip one width, so the
+    // bands read as two tidy blocks rather than one ragged run. GEN has no
+    // edges and lands at the end of the second.
+    let (hf, vhf): (Vec<Band>, Vec<Band>) =
+        shown.iter().partition(|b| b.edges().is_some_and(|(lo, _)| lo < 30e6));
+    let band_w =
+        shown.iter().map(|b| crate::chrome::chip_grid_min_width(ui, b.label())).fold(0.0, f32::max);
+    let mut band_chip = |ui: &mut egui::Ui, b: Band, size: egui::Vec2| {
+        let std_hz = if digital { digi_freq_for_band(mode, b) } else { None };
+        let digi_hz = band_chip_dial(mode, b, std_hz);
+        // A radio that publishes no tuning range keeps every band button:
+        // `may_rx_span` reads an empty range list as "the driver didn't
+        // say", and greying out the whole bar would be a worse guess than
+        // offering a band the radio turns out not to reach. Any *overlap*
+        // is enough — a receiver that reaches into the band without
+        // reaching either end of it still has the band (issue #272).
+        let enabled = caps.is_none_or(|c| b.edges().is_none_or(|(lo, hi)| c.may_rx_span(lo, hi)));
+        let active = match std_hz {
+            Some(hz) => (state.active_freq_hz() - hz).abs() < 500.0,
+            None => state.band == b,
+        };
+        // The published forecast, where there is one. Colour only: the
+        // chip still says what band it is, and a band nothing is published
+        // about — 160 m, 60 m, and everything above 10 m — looks exactly
+        // as it did before rather than being given a verdict it has not
+        // got. The words, the source and the age are in the tooltip.
+        let verdict = conditions.and_then(|c| c.for_band(b, daylight));
+        let tint =
+            verdict.map(sdroxide_solar::BandRating::of).and_then(crate::app::bands::rating_color);
+        let resp = crate::chrome::chip_enabled_tinted(
+            ui,
+            enabled,
+            active,
+            b.label(),
+            tint,
+            std_hz.is_some(),
+            Some(size),
+        );
+        let resp = match verdict {
+            Some(v) => resp.on_hover_text(tr!(
+                "topbar-band-forecast",
+                band = b.label(),
+                verdict = v.to_string(),
+                time = if daylight { "day" } else { "night" }
+            )),
+            None => resp,
+        };
+        // A chip that cannot be pressed has to say why. A band greyed out
+        // with no explanation is what issue #272 was: an HF-plus-6 m
+        // transceiver whose receive range said HF, and one dead button with
+        // nothing on screen naming the range or where it came from.
+        let resp = if enabled {
+            resp
+        } else {
+            resp.on_disabled_hover_text(disabled_band_reason(b, caps, ranges_stated))
+        };
+        if resp.clicked() {
+            match digi_hz {
+                Some(hz) => cmds.push(Command::SetVfo { vfo: state.active_vfo, hz }),
+                None => cmds.push(Command::SetBand(b)),
             }
         }
-    });
+    };
+    for block in [&hf, &vhf] {
+        crate::chrome::chip_grid(ui, block.len(), band_w, |ui, i, size| {
+            band_chip(ui, block[i], size)
+        });
+    }
     ui.add_space(6.0);
+
+    // MODE: one category at a time behind a row of tabs, rather than sixty
+    // chips in one scrolled column (the menu was "very crowded" and picking
+    // from it hard). The tab follows the mode in use, so the menu opens where
+    // the operator is; a tab picked by hand stays until the mode changes.
     crate::chrome::menu_caption(ui, &tr!("topbar-mode"));
-    ui.horizontal_wrapped(|ui| {
-        for m in [
-            Mode::Lsb,
-            Mode::Usb,
-            Mode::Cw,
-            Mode::Am,
-            Mode::Sam,
-            Mode::Nfm,
-            Mode::Wfm,
-            // DRM belongs with the analog modes rather than under "Digital"
-            // below: that heading is the modes the digi engine decodes and
-            // transmits, and DRM is a broadcast to listen to — a demodulator,
-            // like WFM beside it.
-            Mode::Drm,
-            // HD Radio is the same kind of thing — the digital sidecar of an FM
-            // broadcast, a demodulator and not a digi-engine mode — so it sits
-            // here too.
-            Mode::HdRadio,
-            Mode::Digu,
-            Mode::Digl,
-            Mode::Dsb,
-            Mode::Isb,
-            Mode::Spec,
-        ] {
-            // Offered even where it cannot run, greyed out with the reason, so
-            // the operator learns the mode exists and what it would take —
-            // HD Radio without an nrsc5 on the station's machine (issue #488).
-            let why = state.mode_unavailable(m);
-            let resp = crate::chrome::chip_enabled(ui, why.is_none(), mode == m, m.label());
-            let resp = match why {
-                Some(why) => resp.on_disabled_hover_text(why),
-                None => late_mode_tip(resp, m),
-            };
-            if resp.clicked() {
-                cmds.push(Command::SetMode { rx: RxId::Main, mode: m });
+    let tab_id = mode_tab_id(ui.ctx());
+    let mut tab = mode_tab_for(ui.ctx(), mode);
+    crate::chrome::tab_bar(ui, |ui, bar| {
+        for t in ModeTab::ALL {
+            if bar.tab(ui, tab == t, t.caption()).clicked() {
+                tab = t;
             }
         }
     });
-    ui.add_space(6.0);
-    // DIGITAL, sorted by what the operator is after rather than in one row of
-    // forty: HAM for the modes one works other stations in, MONITOR for the
-    // services one listens to (HDZ 17.11.: „mich nervt das Bedienchaos“). The
-    // groups are a table here, not an order in [`Mode::DIGITAL`] — that list
-    // is serialised, and its order is the wire's, not the menu's.
-    for (family, groups) in [(DigiFamily::Ham, HAM_GROUPS), (DigiFamily::Monitor, MONITOR_GROUPS)] {
-        crate::chrome::menu_caption(ui, &family.caption());
-        for &(group, modes) in groups {
-            digi_group_caption(ui, &group.caption());
-            ui.horizontal_wrapped(|ui| {
-                for &m in modes {
-                    if late_mode_tip(crate::chrome::chip(ui, mode == m, m.label()), m).clicked() {
-                        if mode == m {
-                            // Clicked again: leave it. The curtain falls and the
-                            // mode before it comes back (see
-                            // `frame::curtain_drop_id`).
-                            ui.ctx().data_mut(|d| {
-                                d.insert_temp(crate::app::frame::curtain_drop_id(), true)
-                            });
-                        } else {
-                            cmds.push(Command::SetMode { rx: RxId::Main, mode: m });
-                        }
-                    }
-                }
-            });
+    ui.ctx().data_mut(|d| d.insert_temp(tab_id, (tab, mode)));
+    ui.add_space(4.0);
+    // One width for every chip in the tab, its widest label's, so the tab is
+    // a block of equal columns. Per tab rather than over all of them: VOICE's
+    // short labels then stand several more to a row than DOMINOEX would let
+    // them, which on a phone is the difference between scrolling and not.
+    // The edge bar takes a few points of it.
+    let mode_w = tab
+        .groups()
+        .iter()
+        .flat_map(|(_, modes)| modes.iter())
+        .map(|m| crate::chrome::chip_grid_min_width(ui, m.label()))
+        .fold(0.0, f32::max)
+        + 6.0;
+    for &(sub, modes) in tab.groups() {
+        if let Some(sub) = sub {
+            digi_group_caption(ui, &sub.caption());
         }
-        if family == DigiFamily::Monitor {
-            // Probes are windows, not modes: each decoder there sets its own
-            // receiver up, so the chip opens the window and the window does
-            // the rest. Here so that radiosondes are no longer only behind
-            // the ISM window's header and weather satellites only behind the
-            // SAT window's (HDZ: „Satelliten sind Sonden“).
-            digi_group_caption(ui, &tr!("topbar-digi-probes"));
-            ui.horizontal_wrapped(|ui| {
-                for p in Probe::ALL {
-                    let lit = probes.lit.contains(&p);
-                    if crate::chrome::chip(ui, lit, p.label()).on_hover_text(p.hint()).clicked() {
-                        probes.picked = Some(p);
-                    }
+        crate::chrome::chip_grid(ui, modes.len(), mode_w, |ui, i, size| {
+            mode_chip(ui, modes[i], mode, state, size, station_tx, cmds);
+        });
+    }
+    if tab == ModeTab::Utility {
+        // Probes are windows, not modes: each decoder there sets its own
+        // receiver up, so the chip opens the window and the window does
+        // the rest. Here so that radiosondes are no longer only behind
+        // the ISM window's header and weather satellites only behind the
+        // SAT window's (HDZ: „Satelliten sind Sonden“).
+        //
+        // A wrapped row of chips that hug their labels rather than a grid:
+        // WEATHER SATELLITES would set every column's width, and the five
+        // would stand two to a row. Not being a grid also sets them apart
+        // from the modes above, which is what they are.
+        digi_group_caption(ui, &tr!("topbar-digi-probes"));
+        ui.horizontal_wrapped(|ui| {
+            for p in Probe::ALL {
+                let lit = probes.lit.contains(&p);
+                if crate::chrome::chip(ui, lit, p.label()).on_hover_text(p.hint()).clicked() {
+                    probes.picked = Some(p);
                 }
-            });
+            }
+        });
+    }
+    if station_tx {
+        tx_legend(ui);
+    }
+}
+
+/// One mode chip of the MODE grid, with its TX/RX edge when the station
+/// transmits at all.
+///
+/// Offered even where the mode cannot run, greyed out with the reason, so the
+/// operator learns the mode exists and what it would take — HD Radio without
+/// an nrsc5 on the station's machine (issue #488).
+fn mode_chip(
+    ui: &mut egui::Ui,
+    m: Mode,
+    cur: Mode,
+    state: &RadioState,
+    size: egui::Vec2,
+    station_tx: bool,
+    cmds: &mut Vec<Command>,
+) {
+    let why = state.mode_unavailable(m);
+    let tx = station_tx.then(|| m.transmits());
+    let resp = crate::chrome::chip_mode(ui, why.is_none(), cur == m, m.label(), size, tx);
+    let resp = match why {
+        Some(why) => resp.on_disabled_hover_text(why),
+        None => late_mode_tip(resp, m),
+    };
+    if !resp.clicked() {
+        return;
+    }
+    if cur == m && has_curtain(m) {
+        // Clicked again: leave it. The curtain falls and the mode before it
+        // comes back (see `frame::curtain_drop_id`).
+        ui.ctx().data_mut(|d| d.insert_temp(crate::app::frame::curtain_drop_id(), true));
+    } else {
+        cmds.push(Command::SetMode { rx: RxId::Main, mode: m });
+    }
+}
+
+/// The modes that bring their own panel down over the waterfall — the digi
+/// engine's and the four wideband lanes — and so leave it again when their lit
+/// chip is clicked a second time.
+fn has_curtain(m: Mode) -> bool {
+    m.is_digital() || matches!(m, Mode::Adsb | Mode::Vdl2 | Mode::Ais | Mode::Hfdl)
+}
+
+/// The key under the mode grid: the two edges and what they mean, drawn by the
+/// same painter as the chips' own.
+fn tx_legend(ui: &mut egui::Ui) {
+    ui.add_space(2.0);
+    ui.horizontal(|ui| {
+        for (tx, text) in
+            [(true, tr!("topbar-mode-legend-tx")), (false, tr!("topbar-mode-legend-rx"))]
+        {
+            let (r, _) = ui.allocate_exact_size(egui::vec2(6.0, 14.0), egui::Sense::hover());
+            crate::chrome::paint_tx_edge(ui.painter(), r, tx, true);
+            ui.label(RichText::new(text).size(9.0).color(crate::theme::TEXT()));
+            ui.add_space(6.0);
         }
-        ui.add_space(4.0);
+    });
+}
+
+/// Where the MODE tab picked last is kept: with the mode it was picked under,
+/// so a change of mode can take the tab back to where the mode is.
+fn mode_tab_id(ctx: &egui::Context) -> egui::Id {
+    crate::layout::salted_id(ctx, "band-menu-tab")
+}
+
+/// The MODE tab to show: the one picked last, while the mode it was picked
+/// under is still the one in use, and otherwise the tab `mode` lives in.
+fn mode_tab_for(ctx: &egui::Context, mode: Mode) -> ModeTab {
+    let id = mode_tab_id(ctx);
+    match ctx.data(|d| d.get_temp::<(ModeTab, Mode)>(id)) {
+        Some((t, m)) if m == mode => t,
+        _ => ModeTab::of(mode),
     }
 }
 
@@ -9376,111 +9495,185 @@ fn mode_tip(m: Mode) -> String {
     }
 }
 
-/// The two halves of DIGITAL in the band/mode menu.
+/// The MODE section's tabs: every mode the menu offers, sorted by what the
+/// operator is after (HDZ 17.11.: „mich nervt das Bedienchaos“). The groups
+/// are a table here, not an order in [`Mode::ALL`] — that list is serialised,
+/// and its order is the wire's, not the menu's.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum DigiFamily {
-    /// Modes for working other stations: conversation, weak-signal, pictures, data.
-    Ham,
-    /// Services one listens to: aircraft, ships, probes.
-    Monitor,
+enum ModeTab {
+    /// Speech and Morse, analog and digital: the modes worked by ear.
+    Voice,
+    /// Broadcasts to listen to, and the spectrum-only view.
+    Broadcast,
+    /// Keyboard conversation: text in, text out, a QSO at typing speed.
+    Keyboard,
+    /// Structured weak-signal modes: fixed messages in timed slots.
+    WeakSignal,
+    Image,
+    /// Packet, the TNC modems, and the raw data sidebands they ride on.
+    Data,
+    /// Services one listens to — aircraft, ships — and the PROBES windows.
+    Utility,
 }
 
-impl DigiFamily {
+impl ModeTab {
+    const ALL: [ModeTab; 7] = [
+        ModeTab::Voice,
+        ModeTab::Broadcast,
+        ModeTab::Keyboard,
+        ModeTab::WeakSignal,
+        ModeTab::Image,
+        ModeTab::Data,
+        ModeTab::Utility,
+    ];
+
     fn caption(self) -> String {
         match self {
-            DigiFamily::Ham => tr!("topbar-ham"),
-            DigiFamily::Monitor => tr!("topbar-monitor"),
+            ModeTab::Voice => tr!("topbar-mode-tab-voice"),
+            ModeTab::Broadcast => tr!("topbar-mode-tab-broadcast"),
+            ModeTab::Keyboard => tr!("topbar-mode-tab-keyboard"),
+            ModeTab::WeakSignal => tr!("topbar-mode-tab-weak"),
+            ModeTab::Image => tr!("topbar-digi-image"),
+            ModeTab::Data => tr!("topbar-digi-data"),
+            ModeTab::Utility => tr!("topbar-mode-tab-utility"),
         }
+    }
+
+    fn groups(self) -> ModeGroups {
+        MODE_TABS.iter().find(|(t, _)| *t == self).map_or(&[], |(_, g)| *g)
+    }
+
+    /// The tab `m` is on. Every mode is on exactly one — see
+    /// `every_mode_is_in_exactly_one_tab`.
+    fn of(m: Mode) -> ModeTab {
+        MODE_TABS
+            .iter()
+            .find(|(_, groups)| groups.iter().any(|(_, modes)| modes.contains(&m)))
+            .map_or(ModeTab::Voice, |(t, _)| *t)
     }
 }
 
-/// A small heading over one group of chips in DIGITAL.
+/// A small heading over part of a tab's chips.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum DigiGroup {
-    Talk,
-    DigiModes,
-    Image,
-    Data,
+enum SubGroup {
     Aviation,
     Sea,
 }
 
-impl DigiGroup {
+impl SubGroup {
     fn caption(self) -> String {
         match self {
-            DigiGroup::Talk => tr!("topbar-digi-talk"),
-            DigiGroup::DigiModes => tr!("topbar-digi-modes"),
-            DigiGroup::Image => tr!("topbar-digi-image"),
-            DigiGroup::Data => tr!("topbar-digi-data"),
-            DigiGroup::Aviation => tr!("topbar-digi-aviation"),
-            DigiGroup::Sea => tr!("topbar-digi-sea"),
+            SubGroup::Aviation => tr!("topbar-digi-aviation"),
+            SubGroup::Sea => tr!("topbar-digi-sea"),
         }
     }
 }
 
-/// HAM: the digital modes for working other stations. Every mode of
-/// [`Mode::DIGITAL`] and the four lanes of their own (ADS-B, VDL2, AIS, HFDL)
-/// is in exactly one group of HAM or MONITOR — see
-/// `every_digital_mode_is_in_exactly_one_group`.
-const HAM_GROUPS: &[(DigiGroup, &[Mode])] = &[
-    // Keyboard conversation: text in, text out, a QSO at typing speed.
+/// One tab's chips, in runs under an optional heading.
+type ModeGroups = &'static [(Option<SubGroup>, &'static [Mode])];
+
+/// Every mode of [`Mode::ALL`] is in exactly one tab — see
+/// `every_mode_is_in_exactly_one_tab`.
+const MODE_TABS: &[(ModeTab, ModeGroups)] = &[
     (
-        DigiGroup::Talk,
+        ModeTab::Voice,
+        &[(
+            None,
+            &[
+                Mode::Lsb,
+                Mode::Usb,
+                Mode::Cw,
+                Mode::Am,
+                Mode::Sam,
+                Mode::Nfm,
+                Mode::Dsb,
+                Mode::Isb,
+                // FreeDV's digital voice: spoken into a microphone and heard
+                // from a speaker, whatever it is on the air.
+                Mode::Rade,
+            ],
+        )],
+    ),
+    // DRM and HD Radio are here rather than with the digital modes: they are
+    // broadcasts to listen to, demodulators like WFM beside them, not modes
+    // the digi engine works.
+    (ModeTab::Broadcast, &[(None, &[Mode::Wfm, Mode::Drm, Mode::HdRadio, Mode::Spec])]),
+    (
+        ModeTab::Keyboard,
+        &[(
+            None,
+            &[
+                Mode::Psk,
+                Mode::Rtty,
+                Mode::RttyFm,
+                Mode::Olivia,
+                Mode::Contestia,
+                Mode::Thor,
+                Mode::DominoEx,
+                Mode::Mfsk,
+                Mode::Mt63,
+                Mode::Fsq,
+                Mode::Jtty,
+                Mode::Hell,
+                Mode::AtChat,
+            ],
+        )],
+    ),
+    (
+        ModeTab::WeakSignal,
+        &[(
+            None,
+            &[
+                Mode::Ft8,
+                Mode::Ft4,
+                Mode::Ft2,
+                Mode::Js8,
+                Mode::Wspr,
+                Mode::Pi4,
+                Mode::Fst4,
+                Mode::Q65,
+                Mode::Jt65,
+                Mode::Jt9,
+                Mode::Msk144,
+                Mode::Fsk441,
+            ],
+        )],
+    ),
+    (ModeTab::Image, &[(None, &[Mode::Sstv, Mode::SstvFm, Mode::Rifp, Mode::RfPaint])]),
+    (
+        ModeTab::Data,
+        &[(
+            None,
+            &[
+                Mode::Digu,
+                Mode::Digl,
+                Mode::Packet,
+                Mode::PacketHf,
+                Mode::Aprs,
+                Mode::Mercury,
+                Mode::Data2g,
+            ],
+        )],
+    ),
+    // WEFAX and NAVTEX are here rather than with the amateur modes because
+    // what they carry is the maritime weather and safety service (DWD
+    // Pinneberg, the coast stations), not other amateurs.
+    (
+        ModeTab::Utility,
         &[
-            Mode::Psk,
-            Mode::Rtty,
-            Mode::RttyFm,
-            Mode::Olivia,
-            Mode::Contestia,
-            Mode::Thor,
-            Mode::DominoEx,
-            Mode::Mfsk,
-            Mode::Mt63,
-            Mode::Fsq,
-            Mode::Jtty,
-            Mode::Hell,
-            Mode::AtChat,
-            Mode::Rade,
+            (Some(SubGroup::Aviation), &[Mode::Adsb, Mode::Vdl2, Mode::Acars, Mode::Hfdl]),
+            (Some(SubGroup::Sea), &[Mode::Ais, Mode::Navtex, Mode::Wefax]),
         ],
     ),
-    // Structured weak-signal modes: fixed messages in timed slots.
-    (
-        DigiGroup::DigiModes,
-        &[
-            Mode::Ft8,
-            Mode::Ft4,
-            Mode::Ft2,
-            Mode::Js8,
-            Mode::Wspr,
-            Mode::Pi4,
-            Mode::Fst4,
-            Mode::Q65,
-            Mode::Jt65,
-            Mode::Jt9,
-            Mode::Msk144,
-            Mode::Fsk441,
-        ],
-    ),
-    (DigiGroup::Image, &[Mode::Sstv, Mode::SstvFm, Mode::Rifp, Mode::RfPaint]),
-    (DigiGroup::Data, &[Mode::Packet, Mode::PacketHf, Mode::Aprs, Mode::Mercury, Mode::Data2g]),
 ];
 
-/// MONITOR: services one listens to. WEFAX and NAVTEX are here rather than
-/// under HAM because what they carry is the maritime weather and safety
-/// service (DWD Pinneberg, the coast stations), not other amateurs.
-const MONITOR_GROUPS: &[(DigiGroup, &[Mode])] = &[
-    (DigiGroup::Aviation, &[Mode::Adsb, Mode::Vdl2, Mode::Acars, Mode::Hfdl]),
-    (DigiGroup::Sea, &[Mode::Ais, Mode::Navtex, Mode::Wefax]),
-];
-
-/// A group heading inside DIGITAL: smaller and dimmer than the section
-/// captions, so HAM and MONITOR still read as the two sections.
+/// A heading inside a MODE tab: smaller and dimmer than the section captions.
 fn digi_group_caption(ui: &mut egui::Ui, text: &str) {
     ui.add_space(1.0);
     ui.label(RichText::new(text).color(crate::theme::TEXT()).size(8.5));
 }
 
-/// The PROBES row of MONITOR: windows rather than modes. The menu only says
+/// The PROBES row of the Utility tab: windows rather than modes. The menu only says
 /// which was picked; opening it is the caller's, who owns the windows.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(in crate::app) enum Probe {
@@ -9731,6 +9924,21 @@ fn fit_shift_readout(ui: &mut egui::Ui, fit_on: bool, shift_db: f32) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_sdrplay_rate_chip_names_every_rate_exactly() {
+        use sdroxide_types::SdrPlayConfig;
+        assert_eq!(sdrplay_rate_label(2_000_000.0), "SR 2M");
+        assert_eq!(sdrplay_rate_label(10_000_000.0), "SR 10M");
+        assert_eq!(sdrplay_rate_label(250_000.0), "SR 250k");
+        assert_eq!(sdrplay_rate_label(62_500.0), "SR 62.5k");
+        // Every rung of both ladders gets a label of its own.
+        for rates in [&SdrPlayConfig::SAMPLE_RATES[..], &SdrPlayConfig::DUAL_SAMPLE_RATES[..]] {
+            let mut seen: Vec<String> = rates.iter().map(|&r| sdrplay_rate_label(r)).collect();
+            seen.dedup();
+            assert_eq!(seen.len(), rates.len());
+        }
+    }
+
     #[test]
     fn a_custom_preset_is_a_usable_passband() {
         // Edges typed the wrong way round are swapped.
@@ -11472,6 +11680,12 @@ mod tests {
         label: &str,
     ) -> (Vec<Command>, egui::Context) {
         let (ctx, input) = desktop_ctx();
+        // A mode chip is only drawn while its tab is open: open the one the
+        // label is on, as the operator would before clicking it.
+        if let Some(m) = Mode::ALL.into_iter().find(|m| m.label() == label) {
+            let id = mode_tab_id(&ctx);
+            ctx.data_mut(|d| d.insert_temp(id, (ModeTab::of(m), state.rx[0].mode)));
+        }
         let draw = |input: egui::RawInput, cmds: &mut Vec<Command>| {
             ctx.run_ui(input, |ui| {
                 band_mode_menu(
@@ -11481,6 +11695,7 @@ mod tests {
                     None,
                     false,
                     None,
+                    true,
                     true,
                     &mut ProbeRow::default(),
                     cmds,
@@ -11582,6 +11797,7 @@ mod tests {
                     None,
                     false,
                     None,
+                    true,
                     true,
                     &mut ProbeRow::default(),
                     &mut Vec::new(),
@@ -11694,54 +11910,44 @@ mod tests {
         assert_eq!(band_chip_dial(Mode::Lsb, Band::M20, None), None);
     }
 
-    /// DIGITAL is sorted into groups by a table in the UI, apart from the
-    /// serialised [`Mode::DIGITAL`]. A mode added there and forgotten here
-    /// would vanish from the menu, and one listed twice would light two
-    /// chips — so every digital mode, and the four lanes of their own, is in
-    /// exactly one group.
+    /// MODE is sorted into tabs by a table in the UI, apart from the
+    /// serialised [`Mode::ALL`]. A mode added there and forgotten here would
+    /// vanish from the menu, and one listed twice would light two chips — so
+    /// every mode is in exactly one tab.
     #[test]
-    fn every_digital_mode_is_in_exactly_one_group() {
-        let grouped: Vec<Mode> = HAM_GROUPS
+    fn every_mode_is_in_exactly_one_tab() {
+        let tabbed: Vec<Mode> = MODE_TABS
             .iter()
-            .chain(MONITOR_GROUPS)
-            .flat_map(|(_, modes)| modes.iter().copied())
+            .flat_map(|(_, groups)| groups.iter().flat_map(|(_, modes)| modes.iter().copied()))
             .collect();
-        let wanted: Vec<Mode> = Mode::DIGITAL
-            .into_iter()
-            .chain([Mode::Adsb, Mode::Vdl2, Mode::Ais, Mode::Hfdl])
-            .collect();
-        for m in &wanted {
-            let n = grouped.iter().filter(|g| *g == m).count();
-            assert_eq!(n, 1, "{} is in {n} groups", m.label());
+        for m in Mode::ALL {
+            let n = tabbed.iter().filter(|t| **t == m).count();
+            assert_eq!(n, 1, "{} is in {n} tabs", m.label());
         }
-        assert_eq!(grouped.len(), wanted.len(), "a group holds a mode DIGITAL does not");
+        assert_eq!(tabbed.len(), Mode::ALL.len(), "a tab holds a mode Mode::ALL does not");
+        for t in ModeTab::ALL {
+            assert!(!t.groups().is_empty(), "{t:?} has no chips");
+        }
+    }
+
+    /// The menu opens on the tab of the mode in use; a tab picked by hand
+    /// stays while that mode does, and gives way when the mode changes.
+    #[test]
+    fn mode_tab_follows_the_current_mode() {
+        let ctx = egui::Context::default();
+        assert_eq!(mode_tab_for(&ctx, Mode::Ft8), ModeTab::WeakSignal);
+        assert_eq!(mode_tab_for(&ctx, Mode::Navtex), ModeTab::Utility);
+        let id = mode_tab_id(&ctx);
+        ctx.data_mut(|d| d.insert_temp(id, (ModeTab::Image, Mode::Usb)));
+        assert_eq!(mode_tab_for(&ctx, Mode::Usb), ModeTab::Image, "the picked tab was dropped");
+        assert_eq!(mode_tab_for(&ctx, Mode::Psk), ModeTab::Keyboard, "a new mode kept the tab");
     }
 
     /// Every chip in the menu has its line, and the line stays a line: one
     /// row of a tooltip, not a paragraph (the manual has the paragraphs).
     #[test]
     fn every_mode_chip_has_a_one_line_tip() {
-        let menu = Mode::DIGITAL.into_iter().chain([
-            Mode::Adsb,
-            Mode::Vdl2,
-            Mode::Ais,
-            Mode::Hfdl,
-            Mode::Lsb,
-            Mode::Usb,
-            Mode::Cw,
-            Mode::Am,
-            Mode::Sam,
-            Mode::Nfm,
-            Mode::Wfm,
-            Mode::Drm,
-            Mode::HdRadio,
-            Mode::Digu,
-            Mode::Digl,
-            Mode::Dsb,
-            Mode::Isb,
-            Mode::Spec,
-        ]);
-        for m in menu {
+        for m in Mode::ALL {
             let tip = mode_tip(m);
             assert!(!tip.is_empty() && !tip.starts_with("mode-tip-"), "{}: no tip", m.label());
             assert!(tip.chars().count() <= 72 && !tip.contains('\n'), "{}: {tip}", m.label());
@@ -11765,6 +11971,8 @@ mod tests {
         );
 
         let (ctx, input) = desktop_ctx();
+        let id = mode_tab_id(&ctx);
+        ctx.data_mut(|d| d.insert_temp(id, (ModeTab::Utility, Mode::Usb)));
         let mut picked = None;
         let draw = |input: egui::RawInput, picked: &mut Option<Probe>| {
             ctx.run_ui(input, |ui| {
@@ -11777,6 +11985,7 @@ mod tests {
                     None,
                     false,
                     None,
+                    true,
                     true,
                     &mut probes,
                     &mut cmds,
@@ -11845,6 +12054,78 @@ mod tests {
                 "{screen:?}: the band menu spans {r:?}"
             );
         }
+    }
+
+    /// How tall the band/mode menu's body comes out on a `screen`-sized
+    /// phone with `tab` open, RECENT row included, at the width the popup
+    /// gives it.
+    fn band_menu_body_h(screen: egui::Vec2, tab: ModeTab) -> f32 {
+        let ctx = egui::Context::default();
+        let tier = crate::layout::tier_for(screen, sdroxide_types::LayoutMode::Auto);
+        crate::layout::set_tier(&ctx, tier);
+        crate::theme::apply_metrics(&ctx, tier);
+        let state = RadioState::default();
+        let id = mode_tab_id(&ctx);
+        ctx.data_mut(|d| d.insert_temp(id, (tab, state.rx[0].mode)));
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, screen)),
+            ..Default::default()
+        };
+        let mut h = 0.0;
+        ctx.run_ui(input, |ui| {
+            // The popup's own body: its width cap and its item spacing.
+            let w = (screen.x - 24.0).clamp(160.0, 430.0);
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+            let body = egui::Rect::from_min_size(ui.max_rect().min, egui::vec2(w, f32::INFINITY));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
+                crate::app::workplaces::workplace_rows(
+                    ui,
+                    &[],
+                    (Band::M20, Mode::Usb),
+                    Vfo::A,
+                    &mut Vec::new(),
+                );
+                band_mode_menu(
+                    ui,
+                    state.rx[0].mode,
+                    &state,
+                    None,
+                    false,
+                    None,
+                    true,
+                    true,
+                    &mut ProbeRow::default(),
+                    &mut Vec::new(),
+                );
+                h = ui.min_rect().height();
+            });
+        })
+        .drop_without_applying_deltas();
+        h
+    }
+
+    /// On a phone held upright every MODE tab fits the popup without
+    /// scrolling — the point of putting the modes behind tabs. The popup may
+    /// grow to the bottom of an upright touch screen
+    /// (`chrome::popup_max_height`); 120 pt is a generous phone top bar for
+    /// the band chip to sit in.
+    #[test]
+    fn every_mode_tab_fits_a_portrait_phone_without_scrolling() {
+        let mut over = Vec::new();
+        for screen in [egui::vec2(360.0, 800.0), egui::vec2(393.0, 852.0)] {
+            let room = crate::chrome::popup_max_height(
+                egui::Rect::from_min_size(egui::Pos2::ZERO, screen),
+                120.0,
+                true,
+            );
+            for tab in ModeTab::ALL {
+                let h = band_menu_body_h(screen, tab);
+                if h > room {
+                    over.push(format!("{screen:?} {tab:?}: {h} > {room}"));
+                }
+            }
+        }
+        assert!(over.is_empty(), "taller than the popup: {over:#?}");
     }
 
     /// The band selector docks as a column beside the waterfall on desktop and

@@ -451,6 +451,14 @@ impl ChromeStyle {
 pub enum SmeterStyle {
     /// Horizontal gradient bar with a graduated scale beneath it.
     Bar,
+    /// The bar's scale as a row of equal blocks, green below S9 and red above:
+    /// the reading is counted in lit blocks rather than judged by where a fill
+    /// ends.
+    ///
+    /// Inserted before `Needle` because that one has to stay last (below), so
+    /// an older build reading a config written by a newer one sees an unknown
+    /// name and comes up on the needle rather than dropping `[ui]`.
+    Leds,
     /// Scrolling trace of the last quarter-minute — reads fading and QSB (and,
     /// on transmit, how SWR behaved across the over) the way neither of the
     /// instantaneous faces can.
@@ -476,7 +484,8 @@ impl SmeterStyle {
     pub fn next(self) -> Self {
         match self {
             SmeterStyle::Needle => SmeterStyle::Bar,
-            SmeterStyle::Bar => SmeterStyle::Trace,
+            SmeterStyle::Bar => SmeterStyle::Leds,
+            SmeterStyle::Leds => SmeterStyle::Trace,
             SmeterStyle::Trace => SmeterStyle::Snr,
             SmeterStyle::Snr => SmeterStyle::Needle,
         }
@@ -868,6 +877,13 @@ pub struct UiSettings {
     /// interpolated picture cannot be told apart from a genuinely wider signal
     /// (issue #375).
     pub waterfall_smooth: bool,
+    /// Whether the UTC times are written down the left of the waterfall.
+    ///
+    /// On by default: the time axis is how an operator says when something was
+    /// heard. Off leaves the faint gridlines, which still mark the round times,
+    /// and drops the labels, for a waterfall read as a picture rather than an
+    /// instrument (issue #952; from sdroxide-brown).
+    pub waterfall_time_labels: bool,
     /// How many columns the panadapter and its waterfall are drawn with.
     ///
     /// This screen's preference, like the frame rate above it and for the same
@@ -887,7 +903,11 @@ pub struct UiSettings {
     /// This screen's preference, like the theme: the spots themselves are the
     /// station's, but what colour they are painted is the operator's, and a
     /// remote client picks its own.
-    #[serde(default = "default_spot_colors", deserialize_with = "spot_colors", serialize_with = "as_list")]
+    #[serde(
+        default = "default_spot_colors",
+        deserialize_with = "spot_colors",
+        serialize_with = "as_list"
+    )]
     pub spot_colors: [[u8; 3]; SpotKind::COUNT],
     /// The shade each band-plan class wears on the strip along the bottom of
     /// the waterfall, indexed by [`BandplanKind::index`]. Starts at
@@ -896,7 +916,11 @@ pub struct UiSettings {
     /// This screen's preference, like the spot tints above: the plan itself is
     /// the station's, but what colour an allocation is shaded is whatever the
     /// operator looking at it can read (issue #145).
-    #[serde(default = "default_bandplan_colors", deserialize_with = "bandplan_colors", serialize_with = "as_list")]
+    #[serde(
+        default = "default_bandplan_colors",
+        deserialize_with = "bandplan_colors",
+        serialize_with = "as_list"
+    )]
     pub bandplan_colors: [[u8; 3]; BandplanKind::COUNT],
     /// Which layout the window wears, or `Auto` to pick from the viewport.
     pub layout: LayoutMode,
@@ -1069,7 +1093,11 @@ pub struct UiSettings {
     /// **Native only.** The browser has no second window and keeps every module
     /// in-window, so the flags are ignored there. Machine-local: where a window
     /// sits is a property of this screen.
-    #[serde(default = "default_detached", deserialize_with = "detached_slots", serialize_with = "as_list")]
+    #[serde(
+        default = "default_detached",
+        deserialize_with = "detached_slots",
+        serialize_with = "as_list"
+    )]
     pub detached: [DetachedState; DetachableModule::COUNT],
     /// The first-start welcome has been answered with "done", so it is not
     /// shown again. It only ever appears to a station with no callsign, which
@@ -1162,6 +1190,7 @@ impl Default for UiSettings {
             spectrum_3d_speed: Speed::Medium,
             waterfall_palette: 0,
             waterfall_smooth: true,
+            waterfall_time_labels: true,
             tune_step_buttons: true,
             // 1 kHz: the round step the operators who asked for this tune in,
             // on a band where the stations sit 3 kHz apart.

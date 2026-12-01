@@ -91,6 +91,9 @@ settings-ui-tuning-snap = Первое нажатие выравнивает п�
 settings-ui-smoothing = Сглаживание водопада
 settings-ui-smoothing-interpolate = Интерполяция
     .hint = Смешивает каждый пиксель экрана с соседними бинами и строками, чтобы сигнал выглядел непрерывным там, где дисплей шире преобразования. Выключите для прямоугольного водопада — один блок на бин и на строку, — который нужен, чтобы читать форму сигнала по картинке: интерполированный сигнал не отличить от действительно более широкого. Вторая половина этого — больший FFT (микросхема FFT).
+settings-ui-waterfall-time-labels = Время на водопаде
+settings-ui-waterfall-time-labels-show = Метки UTC слева
+    .hint = Подписывает время UTC у линий времени водопада. Если выключено, остаются бледные линии, отмечающие круглое время, но без подписей.
 settings-ui-clock = Часы
 settings-ui-clock-show = UTC и местное время на панораме
     .hint = Настенные часы в правом верхнем углу панорамы, в UTC и в вашем поясе.
@@ -574,6 +577,7 @@ settings-controls-points-per-step = Плавная прокрутка на ша�
 settings-controls-points-per-step-hover = Сколько плавной прокрутки составляет один шаг, в пунктах: трекпад, боковое колесо без щелчков, колесо, сообщающее о щелчке по частям. Меньше — быстрее. Колесо, сообщающее о целых щелчках, даёт один шаг на щелчок при любом значении.
 settings-controls-zoom-rate = Скорость масштабирования
 settings-controls-click-tune-rounding = Округление при настройке кликом
+settings-controls-click-tune-rounding-cw = Округление при настройке кликом (CW)
 settings-controls-invert-wheel-direction = Инвертировать направление колеса
 settings-controls-left-drag-tunes-well-pans = Перетаскивание левой кнопкой настраивает, а не только двигает вид
 settings-controls-off-makes-left-drag-pan = Выкл. — перетаскивание левой кнопкой только двигает вид, как правой.
@@ -830,8 +834,6 @@ settings-relay-line = Линия
 settings-relay-transmitting = Передача —
 settings-relay-high-line = высокий уровень на линии
 settings-relay-most-opto-isolated-interfaces-pull = Большинство интерфейсов с оптоизоляцией тянут линию вниз, когда аппарат включает передачу, поэтому обычно это выключено
-settings-relay-belongs-radio = Принадлежит радио
-settings-relay-which-radio-tab-sensed-transceiver = Какой вкладке радио принадлежит контролируемый трансивер. На станции с одним радио это 1, и ничто от этого не зависит.
 settings-relay-needs-serial-port-handshake-lines = Нужен последовательный порт — на нём находятся линии рукопожатия.
 settings-relay-wiring-only-fail-safe-survives = Монтаж — единственная защита при сбое, которая переживает эту программу.
 settings-relay-choose-tx-closes-so-de = Выбирайте «Замыкается при передаче», чтобы *обесточенный* контакт был нужным состоянием, когда плата отключена, компьютер выключен или sdroxide не запущен. При монтаже, где обесточенное означает заземлённое, мёртвое реле оставляет SDR глухим — неприятно, но безопасно. При монтаже наоборот мёртвое реле плюс одна передача — мёртвый фронтенд. С настоящим усилителем за ним выбирайте первое.
@@ -1048,6 +1050,7 @@ settings-profiles-delete = Удалить «{ $name }»
 
 settings-relay-not-usable = Пока не годится: { $why }
 settings-relay-receiving = приём
+settings-relay-owned-by-this-radio = закреплён за этим радио
 settings-relay-rx-tx-words = { $rx } / TX { $tx }
 
 ## Окно настроек, Серверы: сообщения со значениями
@@ -1883,8 +1886,6 @@ settings-radio-both-tuners-running-api-fixes = Когда работают об�
 settings-radio-rates-below-2-msps-run = Частоты ниже 2 Msps работают с АЦП на 2 Msps и децимируют в службе. Вступает в силу при «Применить».
 settings-radio-reduced-adc-resolution = {"  "}(сниженное разрешение АЦП)
 topbar-sdrplay-if-hint = Один тюнер на низкой ПЧ (1,620 МГц) вместо нулевой ПЧ: нет пика DC, утечки гетеродина и зеркала в центре. По умолчанию до 2 Msps; более широкая частота работает на нулевой ПЧ, щелчок там даёт 2 Msps на низкой ПЧ. Переключение переоткрывает радио.
-topbar-sdrplay-if-low-hint = Низкая ПЧ (1,620 МГц): нет пика DC, утечки гетеродина и зеркала в центре. Щелчок: нулевая ПЧ, для частот выше 2 Msps.
-topbar-sdrplay-if-zero-hint = Нулевая ПЧ: пик DC, утечка гетеродина и зеркало в центре выглядят как сигналы. Уменьшите полосу до 2 Msps для низкой ПЧ без этих артефактов: щелчок.
 topbar-sdrplay-if-dual = RSPduo с двумя тюнерами и так работает на низкой ПЧ
 settings-radio-if-bandwidth = Полоса ПЧ
 settings-radio-low-if = Низкая ПЧ
@@ -2049,8 +2050,8 @@ topbar-logbook-spots-awards-memories-scanner = Журнал, споты, наг�
 topbar-system = СИСТЕМА
 topbar-linked = Связано
 topbar-not-linked = Не связано
-topbar-bar-trace = столбцы / след
-topbar-needle-bar-trace = стрелка / столбцы / след
+topbar-bar-trace = столбцы / светодиоды / след
+topbar-needle-bar-trace = стрелка / столбцы / светодиоды / след
 topbar-swap-vfos = Поменять VFO местами
 topbar-copy-b = Копировать A в B
 topbar-clip = Буфер: левый — заполнить / правый — очистить
@@ -2190,10 +2191,6 @@ topbar-radio-s-own-power-switch =
     Чтобы ВКЛ. до чего-то дотянулось, управляющая часть радио должна оставаться активной, пока оно выключено: Network Control по LAN или порт CI-V, всё ещё запитанный от сети у аппарата, выключенного кнопкой на передней панели.
 topbar-switch-radio = Включить радио
 topbar-switch-radio-off-audio-meters = Выключить радио. Вместе с ним останавливаются звук и измерители.
-topbar-what-second-aerial-click-swap =
-    Для чего вторая антенна — нажмите, чтобы поменять.
-
-    ПОДАВИТЬ вычитает её из первой с усилением, фазой и задержкой, при которых локальный источник шума совпадает на обеих: DSP-форма фазовращателя для подавления шума. СЛОЖИТЬ складывает их в фазе, которая усиливает, взвешенными по тому, насколько хорошо слышит каждая, — разнесённый приём, который заполняет замирания.
 topbar-hold = УДЕРЖАНИЕ
 topbar-stop-filter-moving-reach-moment = Остановить движение фильтра. Тянитесь к этому в тот же миг, как появляется провал: фильтр, оставленный адаптироваться, снова наведётся на то, что стало громче всего, а на тихом диапазоне это станция, которую вы слушаете.
 topbar-restart = ПЕРЕЗАПУСК
@@ -2302,6 +2299,20 @@ topbar-recent = НЕДАВНИЕ
 topbar-recent-empty =
     Заполняется после 3 с на месте
 topbar-mode = РЕЖИМ
+topbar-recent-more = ЕЩЁ { $n }
+topbar-recent-less = МЕНЬШЕ
+topbar-mode-tab-voice = Голос
+topbar-mode-tab-broadcast = Вещание
+topbar-mode-tab-keyboard = Клавиатура
+topbar-mode-tab-weak = Слабый сигнал
+topbar-mode-tab-utility = Службы
+topbar-mode-legend-tx = передаёт
+topbar-mode-legend-rx = только приём
+topbar-digi-image = Изображение
+topbar-digi-data = Данные
+topbar-digi-aviation = Авиация
+topbar-digi-sea = Море
+topbar-digi-probes = Зонды
 
 ## Верхняя панель: чипы окон блока «Система».
 
@@ -6049,9 +6060,6 @@ textmodem-psk-coded-hint =
            *[other] несущей
         }, { $code }, ширина { $bw } Гц
 
-topbar-sk-filter-after-nr-hint = SK после RNN/DFNR — а значит после АРУ: что фильтр убрал, не возвращается (см. усиление рядом); выкл.: перед АРУ, которая восстанавливает уровень
-topbar-sk-filter-boost-hint = Усиление после SK-фильтра, 0–18 дБ (5 дБ), мягкое ограничение ниже полной шкалы: после NR уровень, убранный фильтром, никто не восстанавливает
-topbar-sk-filter-boost-before-nr = До NR уровень восстанавливает АРУ; усиление действует только после NR
 
 ## hfdl: наземные станции (src/app/hfdl.rs)
 
@@ -6156,3 +6164,19 @@ hfdl-feed-sbs-status = { $clients ->
         [many] { $clients } клиентов подключено
        *[other] { $clients } клиента подключено
     } · отправлено позиций: { $n }
+
+backend-perseus = Microtelecom Perseus (USB)
+
+settings-radio-no-perseus-found-press = Приёмник Perseus не найден — повторите поиск
+
+settings-radio-settled-at-open = задаётся при открытии: приёмник перепрошивает для этого свой FPGA, смена переоткрывает радио
+
+settings-radio-preselector = Преселектор
+
+settings-radio-preselector-hover = Преселектор приёмника. Пригоден только выше 1,5 МГц; ниже радио отключает его, иначе он убрал бы сигнал, а не диапазон.
+
+settings-radio-perseus-below-1-5-mhz = Только приём. Ниже 1,5 МГц преселектор отключается автоматически: там он убирает сигнал, а не вещательный диапазон.
+
+settings-radio-dither-hover = Аппаратный дизеринг АЦП: немного шума, чтобы младшие разряды оставались линейными. Выключен для тихого диапазона, включён для более чистого измерения.
+
+settings-radio-preamp-hover = Предусилитель АЦП — вторая ступень усиления приёмника, около 10 дБ. Выключен, если тихому диапазону он не нужен: он поднимает шумовой порог вместе с сигналом.
