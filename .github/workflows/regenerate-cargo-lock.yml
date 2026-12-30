@@ -1,0 +1,39 @@
+name: Regenerate Cargo.lock
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  regenerate:
+    name: Regenerate lockfile
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Delete existing Cargo.lock
+        run: rm -f Cargo.lock
+
+      - name: Generate new Cargo.lock
+        run: cargo generate-lockfile
+
+      - name: Commit changes
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add Cargo.lock
+
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: regenerate Cargo.lock"
+            git push
+          else
+            echo "No changes to Cargo.lock."
+          fi
